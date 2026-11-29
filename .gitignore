@@ -225,3 +225,10 @@ docker-compose.override.yml
 core
 core.*
 vgcore.*
+
+# ------------------------------------------------------------
+# 🎬 RECORDED VIDEOS & LINKEDIN SHOWCASE ASSETS
+# ------------------------------------------------------------
+videos/
+*.webm
+linkedin_showcase/
