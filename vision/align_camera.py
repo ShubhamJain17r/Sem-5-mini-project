@@ -119,8 +119,15 @@ class CameraAligner:
             params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
             corners, ids, _ = cv2.aruco.detectMarkers(gray, self.aruco_dict, parameters=params)
 
-        marker_centers = {}
-        if ids is not None and len(ids) > 0:
+        return self.centers_from_aruco(corners, ids)
+
+    @staticmethod
+    def centers_from_aruco(
+        corners: Optional[List[np.ndarray]], ids: Optional[np.ndarray]
+    ) -> Dict[int, Tuple[float, float]]:
+        """Convert pre-detected ArUco corners and IDs to {marker_id: (center_x, center_y)}."""
+        marker_centers: Dict[int, Tuple[float, float]] = {}
+        if ids is not None and corners is not None and len(ids) > 0:
             for i, mid in enumerate(ids.flatten()):
                 if int(mid) in [0, 1, 2, 3]:
                     pts = corners[i][0]

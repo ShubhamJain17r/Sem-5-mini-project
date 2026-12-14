@@ -359,12 +359,17 @@ class ArenaVisionPipeline:
             return unpadded_corners, ids
         return corners, ids
 
-    def calibrate_homography(self, frame: np.ndarray, force_update: bool = False) -> bool:
+    def calibrate_homography(
+        self,
+        frame: np.ndarray,
+        force_update: bool = False,
+        precomputed_aruco: Optional[Tuple[Optional[List[np.ndarray]], Optional[np.ndarray]]] = None,
+    ) -> bool:
         """Detects 4 arena ArUco markers (0, 1, 2, 3) and computes planar homography matrix H."""
         if self.H_locked and not force_update and self.H_matrix is not None:
             return True
 
-        corners, ids = self.detect_aruco_markers(frame)
+        corners, ids = precomputed_aruco if precomputed_aruco is not None else self.detect_aruco_markers(frame)
         if ids is None or len(ids) < 4:
             return self.H_matrix is not None
 
@@ -400,12 +405,16 @@ class ArenaVisionPipeline:
         self.H_matrix = cv2.getPerspectiveTransform(src_pts, self.dst_pts)
         return True
 
-    def compute_camera_extrinsics(self, frame: np.ndarray) -> Dict[str, Any]:
+    def compute_camera_extrinsics(
+        self,
+        frame: np.ndarray,
+        precomputed_aruco: Optional[Tuple[Optional[List[np.ndarray]], Optional[np.ndarray]]] = None,
+    ) -> Dict[str, Any]:
         """
         Computes 3D camera extrinsics (position, height Hc, distance Dc, depression angle, side)
         using cv2.solvePnP against the 4 ground-truth ArUco marker coordinates.
         """
-        corners, ids = self.detect_aruco_markers(frame)
+        corners, ids = precomputed_aruco if precomputed_aruco is not None else self.detect_aruco_markers(frame)
         if ids is None or len(ids) < 4:
             return {
                 "success": False,
@@ -494,7 +503,11 @@ class ArenaVisionPipeline:
         self.camera_extrinsics = result
         return result
 
-    def verify_aruco_markers(self, frame: np.ndarray) -> Dict[str, Any]:
+    def verify_aruco_markers(
+        self,
+        frame: np.ndarray,
+        precomputed_aruco: Optional[Tuple[Optional[List[np.ndarray]], Optional[np.ndarray]]] = None,
+    ) -> Dict[str, Any]:
         """
         Validates presence, corner clearances, and physical orientation angles of all 4 markers:
         - M0 at (Row 6, Col 0 / Top-Left): pointing West (~180°)
@@ -510,7 +523,7 @@ class ArenaVisionPipeline:
             3: {"name": "Marker 3 (Row 11, Col 6 / Bottom-Right)", "expected_deg": 0.0, "expected_dir": "East"},
         }
 
-        corners, ids = self.detect_aruco_markers(frame)
+        corners, ids = precomputed_aruco if precomputed_aruco is not None else self.detect_aruco_markers(frame)
         h, w = frame.shape[:2]
 
         reports = {}
@@ -610,10 +623,14 @@ class ArenaVisionPipeline:
         """Freezes or unlocks the homography matrix to prevent drift or jitter."""
         self.H_locked = locked
 
-    def warp_arena(self, frame: np.ndarray) -> Optional[np.ndarray]:
+    def warp_arena(
+        self,
+        frame: np.ndarray,
+        precomputed_aruco: Optional[Tuple[Optional[List[np.ndarray]], Optional[np.ndarray]]] = None,
+    ) -> Optional[np.ndarray]:
         """Warps the full camera image into the rectified metric arena grid (600x500 px)."""
         if not self.H_locked:
-            self.calibrate_homography(frame, force_update=True)
+            self.calibrate_homography(frame, force_update=True, precomputed_aruco=precomputed_aruco)
         if self.H_matrix is None:
             return None
         return cv2.warpPerspective(frame, self.H_matrix, (self.rect_w, self.rect_h))
@@ -968,7 +985,10 @@ class ArenaVisionPipeline:
         return annotated
 
     def process_frame(
-        self, frame: np.ndarray, draw_grid: bool = True
+        self,
+        frame: np.ndarray,
+        draw_grid: bool = True,
+        precomputed_aruco: Optional[Tuple[Optional[List[np.ndarray]], Optional[np.ndarray]]] = None,
     ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], List[DetectedCube]]:
         """
         Full perception pipeline:
@@ -978,7 +998,7 @@ class ArenaVisionPipeline:
           4. Return (warped_raw, annotated_frame, detected_cubes)
         """
         undistorted = self.undistort(frame)
-        warped = self.warp_arena(undistorted)
+        warped = self.warp_arena(undistorted, precomputed_aruco=precomputed_aruco)
         if warped is None:
             return None, None, []
 
