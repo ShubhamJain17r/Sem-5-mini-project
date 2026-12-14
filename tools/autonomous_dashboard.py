@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """
-xArm 1S Autonomous System Web Dashboard & Digital Twin Synchronizer.
+xArm 1S Autonomous System Web Dashboard (Raspberry Pi 5 Standalone Edition).
 
-Provides an interactive browser interface for the 4-stage autonomous sorting pipeline:
+Lightweight browser interface for the autonomous sorting pipeline:
   - Background Hardware Watchdog (Camera & xArm serial/HID probing, permissions check)
-  - Non-Permanent / Hand-Held Camera Assist HUD (ArUco lock indicators, height & tilt guidance)
-  - "Snap & Lock" stationary frame buffer (freeze frame once aligned, put camera down)
+  - Hand-Held / Overhead Camera Assist HUD (single-pass ArUco lock, height & tilt guidance)
+  - "Snap & Lock" stationary multi-frame consensus in RAM (no SD card writes)
   - Golden Zone Perception & Dynamic Wrist Roll orientation analysis
-  - Digital Twin Synchronization (mirrors detected physical cubes into RViz2 & 3D render)
-  - Dual-mode ROS 2 / Standalone execution with Nearest-First pick-and-place sequencing
+  - Nearest-First pick-and-place sequencing with non-overlapping container slots
+  - On-demand MJPEG streaming & JPEG frame caching for low RPi 5 CPU/RAM usage
 
 Usage:
-  python3 tools/autonomous_dashboard.py [--port 8080] [--camera 0] [--dry-run]
+  python3 tools/autonomous_dashboard.py [--port 8080] [--camera 0] [--fps 10] [--dry-run]
 """
 
 import argparse
@@ -20,49 +20,34 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import os
-import subprocess
+import socket
 import sys
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 import urllib.parse
 
-# Ensure project root and ROS 2 package are importable
+# Ensure project root is importable
 script_dir = os.path.dirname(os.path.realpath(__file__))
 repo_root = os.path.abspath(os.path.join(script_dir, ".."))
-ros_pkg_dir = os.path.join(repo_root, "ros2_ws", "src", "sorting_arm")
-for p in [repo_root, ros_pkg_dir]:
-    if p not in sys.path:
-        sys.path.insert(0, p)
+if repo_root not in sys.path:
+    sys.path.insert(0, repo_root)
 
 import cv2
 import numpy as np
 import yaml
 
 from sorting_arm.kinematics import (
-    DEFAULT_PARAMS,
-    DEG_PER_TICK,
     KinematicParameters,
+    PlacementSlotManager,
     get_compartment_target,
     load_kinematic_parameters,
     solve_ik,
     world_to_arm_polar,
 )
 from sorting_arm.xarm_protocol import XArmDriver, find_all_xarm_devices
-from tools.render_sim_view import MultiViewRenderer
 from vision.align_camera import CameraAligner
 from vision.arena_vision_pipeline import ArenaVisionPipeline, DetectedCube
-
-# Optional ROS 2 integration
-try:
-    import rclpy
-    from rclpy.node import Node
-    from std_msgs.msg import String
-    from sensor_msgs.msg import JointState
-    HAS_ROS2 = True
-except ImportError:
-    rclpy = None
-    HAS_ROS2 = False
 
 
 def build_multiframe_consensus_queue(
@@ -148,24 +133,22 @@ def build_multiframe_consensus_queue(
 class LogManager:
     """Thread-safe circular log buffer for live console streaming."""
 
-    def __init__(self, max_entries: int = 150):
+    def __init__(self, max_entries: int = 120):
         self.max_entries = max_entries
         self.entries: List[Dict[str, str]] = []
         self.lock = threading.Lock()
 
     def log(self, level: str, msg: str):
+        entry = {
+            "time": time.strftime("%H:%M:%S"),
+            "level": level.upper(),
+            "msg": msg,
+        }
         with self.lock:
-            entry = {
-                "time": time.strftime("%H:%M:%S"),
-                "level": level.upper(),
-                "msg": msg,
-            }
             self.entries.append(entry)
             if len(self.entries) > self.max_entries:
                 self.entries.pop(0)
-        # Also print to stdout
-        prefix = f"[{entry['time']}] [{entry['level']}]"
-        print(f"{prefix} {msg}")
+        print(f"[{entry['time']}] [{entry['level']}] {msg}")
 
     def get_logs(self) -> List[Dict[str, str]]:
         with self.lock:
@@ -210,16 +193,12 @@ def get_available_cameras() -> List[Dict[str, Any]]:
                 except Exception:
                     pass
 
-            # Only stream index 0 is valid video capture; stream index 1 is metadata
             if stream_idx == 0:
                 dev_path = f"/dev/{bname}"
                 is_integ = any(w in name.lower() for w in ["integrated", "internal", "built-in", "facetime", "webcam"])
                 is_acc = os.access(dev_path, os.R_OK | os.W_OK) if os.path.exists(dev_path) else False
                 label = f"Camera {idx}: {name} ({dev_path})"
-                if is_integ:
-                    label += " [Laptop Webcam]"
-                else:
-                    label += " [Overhead / USB Camera]"
+                label += " [Internal]" if is_integ else " [USB Camera]"
                 cameras.append({
                     "index": idx,
                     "device": dev_path,
@@ -246,14 +225,23 @@ def get_available_cameras() -> List[Dict[str, Any]]:
 
 class AutonomousSystemManager:
     """
-    Central controller managing camera capture, perception, digital twin,
-    hardware execution, and ROS 2 bridge.
+    Lightweight RPi 5 controller managing camera capture, single-pass ArUco perception,
+    non-overlapping placement slots, and xArm hardware execution.
     """
 
-    def __init__(self, camera_idx: int = 0, port: str = "auto", dry_run: bool = False):
+    def __init__(
+        self,
+        camera_idx: int = 0,
+        port: str = "auto",
+        dry_run: bool = False,
+        fps: float = 10.0,
+        start_threads: bool = True,
+    ):
         self.camera_idx = camera_idx
         self.requested_port = port
         self.dry_run = dry_run
+        self.target_fps = max(1.0, min(30.0, float(fps)))
+        self.frame_interval_sec = 1.0 / self.target_fps
         self.logger = LogManager()
 
         # Hardware handles
@@ -262,28 +250,39 @@ class AutonomousSystemManager:
         self.params: KinematicParameters = load_kinematic_parameters()
         self.pipeline = ArenaVisionPipeline(config_dir=os.path.join(repo_root, "config"))
         self.aligner = CameraAligner(config_dir=os.path.join(repo_root, "config"))
-        self.sim_renderer = MultiViewRenderer(output_dir=os.path.join(repo_root, "artifacts"))
+        self.slot_manager = PlacementSlotManager(grid_cols=2, grid_rows=2, spacing_mm=45.0)
 
         # Hardware & Connection State
         self.camera_connected = False
         self.camera_perm_ok = True
+        self.available_cameras_cache: List[Dict[str, Any]] = []
         self.xarm_connected = False
         self.xarm_port: Optional[str] = None
         self.xarm_type: Optional[str] = None
         self.xarm_perm_ok = False
 
-        # Frame & Multi-Snapshot Consensus State
+        # Frame & Multi-Snapshot Consensus State (RAM-only, no SD card writes)
         self.latest_frame: Optional[np.ndarray] = None
         self.latest_hud_frame: Optional[np.ndarray] = None
         self.latest_warped: Optional[np.ndarray] = None
-        self.latest_sim: Optional[np.ndarray] = None
+        self._hud_seq: int = 0
+        self._warped_seq: int = 0
+        self._cached_hud_seq: int = -1
+        self._cached_hud_jpg: Optional[bytes] = None
+        self._cached_warped_seq: int = -1
+        self._cached_warped_jpg: Optional[bytes] = None
+
         self.is_locked = False
-        self.locked_frame: Optional[np.ndarray] = None
         self.captured_frames: List[Dict[str, Any]] = []
         self.target_capture_count: int = 4
         self.alignment_quality_pct: int = 0
         self.align_prompts: List[str] = []
         self.frame_lock = threading.Lock()
+
+        # Active MJPEG viewer counters (for on-demand rendering)
+        self._viewer_lock = threading.Lock()
+        self._active_camera_viewers: int = 0
+        self._active_warped_viewers: int = 0
 
         # Dynamic cube size & claw open/clamp ticks from config/xarm_hardware.yaml
         self.open_claw_tick = int((self.params.min_safe_ticks or {}).get(1, 250))
@@ -301,7 +300,6 @@ class AutonomousSystemManager:
         # Perception & Scheduling
         self.detected_cubes: List[DetectedCube] = []
         self.target_queue: List[Dict[str, Any]] = []
-        self.sim_cubes: List[Dict[str, Any]] = []
         self.active_target: Optional[Dict[str, Any]] = None
         self.trajectory_step = "idle"
         self.is_executing = False
@@ -309,109 +307,42 @@ class AutonomousSystemManager:
 
         # Current joint ticks
         self.current_joint_ticks = {i: 500 for i in range(1, 7)}
-        self.current_joint_ticks[1] = 250  # Open claw
+        self.current_joint_ticks[1] = self.open_claw_tick
 
-        # ROS 2 Publisher Node
         self.running = True
-        self.ros_node: Optional[Any] = None
-        self.ros_pub_objects: Optional[Any] = None
-        self.ros_pub_joints: Optional[Any] = None
-        self.init_ros2()
+        if start_threads:
+            self.watchdog_thread = threading.Thread(target=self._background_watchdog_loop, daemon=True)
+            self.video_thread = threading.Thread(target=self._background_video_loop, daemon=True)
+            self.watchdog_thread.start()
+            self.video_thread.start()
 
-        # Start background watchdog & video loop
-        self.watchdog_thread = threading.Thread(target=self._background_watchdog_loop, daemon=True)
-        self.video_thread = threading.Thread(target=self._background_video_loop, daemon=True)
-        self.watchdog_thread.start()
-        self.video_thread.start()
+        self.logger.log("STAGE", f"RPi 5 Standalone Dashboard Manager Initialized (target {self.target_fps:.0f} FPS).")
 
-        self.logger.log("STAGE", "Autonomous System Manager Initialized.")
+    def register_viewer(self, stream_kind: str, delta: int) -> None:
+        with self._viewer_lock:
+            if stream_kind == "camera":
+                self._active_camera_viewers = max(0, self._active_camera_viewers + delta)
+            elif stream_kind == "warped":
+                self._active_warped_viewers = max(0, self._active_warped_viewers + delta)
 
-    def init_ros2(self):
-        """Initializes ROS 2 background node if rclpy is available."""
-        global HAS_ROS2
-        if not HAS_ROS2 or rclpy is None:
-            self.logger.log("INFO", "ROS 2 middleware not present; running standalone engine.")
-            return
-
-        try:
-            if not rclpy.ok():
-                rclpy.init(args=None)
-            self.ros_node = Node("autonomous_dashboard_bridge")
-            self.ros_pub_objects = self.ros_node.create_publisher(String, "/vision/detected_objects", 10)
-            self.ros_pub_joints = self.ros_node.create_publisher(JointState, "/xarm_1/joint_states", 10)
-
-            # Spin & publish joint states at 20 Hz for RViz2 digital twin sync
-            def ros_spin():
-                last_pub = 0.0
-                while self.running and rclpy.ok():
-                    try:
-                        rclpy.spin_once(self.ros_node, timeout_sec=0.04)
-                        now = time.time()
-                        if now - last_pub >= 0.05:
-                            self.publish_joint_states()
-                            last_pub = now
-                    except Exception:
-                        break
-
-            threading.Thread(target=ros_spin, daemon=True).start()
-            self.logger.log("SUCCESS", "ROS 2 Bridge initialized: Publishing /vision/detected_objects & /xarm_1/joint_states.")
-        except Exception as e:
-            self.logger.log("WARN", f"ROS 2 Bridge init skipped: {e}")
-
-    def publish_joint_states(self):
-        """Publishes current joint ticks as ROS 2 JointState for RViz2 URDF & ArenaVisualizer."""
-        if self.ros_pub_joints is None or self.ros_node is None or rclpy is None or not rclpy.ok():
-            return
-        try:
-            centers = self.params.nominal_center_ticks or {1: 500, 2: 500, 3: 500, 4: 500, 5: 500, 6: 500}
-            names = ["claw_gripper", "wrist_roll", "wrist_pitch", "elbow_pitch", "shoulder_pitch", "base_yaw"]
-            msg = JointState()
-            msg.header.stamp = self.ros_node.get_clock().now().to_msg()
-            msg.header.frame_id = "xarm_1_base_link"
-            msg.name = names
-            msg.position = [
-                math.radians((self.current_joint_ticks.get(i + 1, centers.get(i + 1, 500)) - centers.get(i + 1, 500)) * DEG_PER_TICK)
-                for i in range(6)
-            ]
-            self.ros_pub_joints.publish(msg)
-        except Exception:
-            pass
-
-    def _update_sim_view(self):
-        """Renders the 3D Digital Twin frame from current joint ticks and sim_cubes."""
-        try:
-            cubes_for_render = self.sim_cubes if self.sim_cubes else [
-                {"x": c.world_x, "y": c.world_y, "z": c.world_z, "color": c.color}
-                for c in self.detected_cubes
-            ]
-            status_lbl = f"SIMULATION | STEP: {self.trajectory_step.upper()}"
-            if self.is_locked and not self.is_executing:
-                status_lbl = f"LOCKED ({len(self.captured_frames)}/{self.target_capture_count}f) | READY TO SORT"
-            sim_img = self.sim_renderer.render_isometric_view(
-                joint_ticks=self.current_joint_ticks,
-                cubes=cubes_for_render,
-                status_text=status_lbl,
-            )
-            with self.frame_lock:
-                self.latest_sim = sim_img
-        except Exception as e:
-            self.logger.log("WARN", f"Sim render error: {e}")
+    def has_active_viewers(self) -> Tuple[bool, bool]:
+        with self._viewer_lock:
+            return (self._active_camera_viewers > 0, self._active_warped_viewers > 0)
 
     # -------------------------------------------------------------------------
     # Background Hardware Watchdog Loop
     # -------------------------------------------------------------------------
     def _background_watchdog_loop(self):
-        """Continuously checks device nodes and permissions every 2 seconds."""
+        """Continuously checks device nodes, cameras, and permissions every 3 seconds."""
         while self.running:
             try:
-                # 1. Probe Video Nodes
+                self.available_cameras_cache = get_available_cameras()
                 dev_path = f"/dev/video{self.camera_idx}"
                 if os.path.exists(dev_path):
                     self.camera_perm_ok = os.access(dev_path, os.R_OK | os.W_OK)
                 else:
                     self.camera_perm_ok = False
 
-                # 2. Probe physical xArm connection
                 devices = find_all_xarm_devices()
                 if devices:
                     self.xarm_port = devices[0][0]
@@ -426,95 +357,95 @@ class AutonomousSystemManager:
             except Exception as e:
                 self.logger.log("WARN", f"Watchdog error: {e}")
 
-            time.sleep(2.0)
+            time.sleep(3.0)
 
     # -------------------------------------------------------------------------
-    # Background Video & Optical Guidance Loop
+    # Background Video & Single-Pass Optical Guidance Loop
     # -------------------------------------------------------------------------
     def _background_video_loop(self):
-        """Continuously grabs frames, runs optical assist & ArUco checks, and updates 3D simulation."""
+        """
+        Grabs frames on demand, runs a SINGLE ArUco detection pass per frame,
+        and pauses completely while frames are locked or no browser is watching.
+        """
         while self.running:
-            if self.cap is None or not self.cap.isOpened():
-                if not self.is_locked:
-                    self._open_camera()
-                self._update_sim_view()
+            if self.is_locked:
                 time.sleep(0.25)
+                continue
+
+            if self.cap is None or not self.cap.isOpened():
+                self._open_camera()
+                time.sleep(0.35)
                 continue
 
             ret, frame = self.cap.read()
             if not ret or frame is None:
                 self.camera_connected = False
-                self._update_sim_view()
-                time.sleep(0.1)
+                time.sleep(0.15)
                 continue
 
             self.camera_connected = True
-
             with self.frame_lock:
                 self.latest_frame = frame
-                process_frame = self.locked_frame if self.is_locked and self.locked_frame is not None else frame
 
-            # Run live CameraAligner HUD (identical to vision/align_camera.py) + ArUco checks
+            cam_viewing, warped_viewing = self.has_active_viewers()
+            if not cam_viewing and not warped_viewing:
+                # No browser stream open: keep latest_frame fresh for Spacebar/Scan, skip heavy HUD/warp
+                time.sleep(0.20)
+                continue
+
             try:
-                align_centers = self.aligner.detect_markers(process_frame)
-                align_metrics = self.aligner.compute_metrics(process_frame.shape, align_centers)
-                hud_img = self.aligner.render_hud(process_frame, align_metrics, align_centers)
+                # Single-pass ArUco detection shared across aligner, extrinsics, verify, and warp
+                aruco_res = self.pipeline.detect_aruco_markers(frame)
+                corners, ids = aruco_res
 
-                marker_status = self.pipeline.verify_aruco_markers(process_frame)
-                self.aruco_reports = marker_status.get("reports", {})
-                self.all_markers_locked = bool(align_metrics.get("detected", False)) or marker_status.get("all_detected", False)
-                if align_metrics.get("detected"):
-                    self.align_prompts = list(align_metrics.get("prompts", []))
-                else:
-                    missing = align_metrics.get("missing_markers", [0, 1, 2, 3])
-                    missing_str = ", ".join(f"M{m}" for m in missing)
-                    self.align_prompts = [f"MISSING ARUCO: {missing_str}"] if missing else []
+                if cam_viewing:
+                    align_centers = self.aligner.centers_from_aruco(corners, ids)
+                    align_metrics = self.aligner.compute_metrics(frame.shape, align_centers)
+                    hud_img = self.aligner.render_hud(frame, align_metrics, align_centers)
 
-                if align_metrics.get("detected"):
-                    if align_metrics.get("is_aligned"):
-                        self.alignment_quality_pct = 98
-                    elif align_metrics.get("is_close"):
-                        self.alignment_quality_pct = 93
+                    marker_status = self.pipeline.verify_aruco_markers(frame, precomputed_aruco=aruco_res)
+                    self.aruco_reports = marker_status.get("reports", {})
+                    self.all_markers_locked = bool(align_metrics.get("detected", False)) or marker_status.get("all_detected", False)
+                    if align_metrics.get("detected"):
+                        self.align_prompts = list(align_metrics.get("prompts", []))
+                        if align_metrics.get("is_aligned"):
+                            self.alignment_quality_pct = 98
+                        elif align_metrics.get("is_close"):
+                            self.alignment_quality_pct = 93
+                        else:
+                            d_err = math.hypot(align_metrics.get("delta_x_mm", 0.0), align_metrics.get("delta_y_mm", 0.0))
+                            self.alignment_quality_pct = max(65, min(91, int(round(92 - d_err * 0.4))))
+
+                        extrinsics = self.pipeline.compute_camera_extrinsics(frame, precomputed_aruco=aruco_res)
+                        if extrinsics.get("success"):
+                            self.camera_height_mm = float(extrinsics.get("height_mm", 0.0))
+                            self.depression_angle_deg = float(extrinsics.get("depression_angle_deg", 0.0))
+                            self.distance_to_center_mm = float(extrinsics.get("distance_to_arena_center_mm", 0.0))
                     else:
-                        d_err = math.hypot(align_metrics.get("delta_x_mm", 0.0), align_metrics.get("delta_y_mm", 0.0))
-                        self.alignment_quality_pct = max(65, min(91, int(round(92 - d_err * 0.4))))
+                        missing = align_metrics.get("missing_markers", [0, 1, 2, 3])
+                        missing_str = ", ".join(f"M{m}" for m in missing)
+                        self.align_prompts = [f"MISSING ARUCO: {missing_str}"] if missing else []
+                        self.alignment_quality_pct = len(align_centers) * 18
 
-                    extrinsics = self.pipeline.compute_camera_extrinsics(process_frame)
-                    if extrinsics.get("success"):
-                        self.camera_height_mm = float(extrinsics.get("height_mm", 0.0))
-                        self.depression_angle_deg = float(extrinsics.get("depression_angle_deg", 0.0))
-                        self.distance_to_center_mm = float(extrinsics.get("distance_to_arena_center_mm", 0.0))
-                else:
-                    det_cnt = len(align_centers)
-                    self.alignment_quality_pct = det_cnt * 18
-
-                with self.frame_lock:
-                    self.latest_hud_frame = hud_img
-
-                # Generate Rectified Warped Frame with Golden Zone HUD
-                warped, annotated_warped, cubes = self.pipeline.process_frame(process_frame, draw_grid=True)
-                if annotated_warped is not None:
-                    overlay = annotated_warped.copy()
-                    if self.is_locked:
-                        cv2.rectangle(overlay, (0, 0), (overlay.shape[1], 40), (16, 185, 129), -1)
-                        cv2.putText(
-                            overlay,
-                            f"LOCKED ({len(self.captured_frames)}/{self.target_capture_count}f) - READY",
-                            (20, 26),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2, cv2.LINE_AA
-                        )
                     with self.frame_lock:
-                        self.latest_warped = overlay
-                        if self.is_locked and not self.sim_cubes:
-                            self.detected_cubes = cubes
+                        self.latest_hud_frame = hud_img
+                        self._hud_seq += 1
+
+                if warped_viewing:
+                    _, annotated_warped, _ = self.pipeline.process_frame(
+                        frame, draw_grid=True, precomputed_aruco=aruco_res
+                    )
+                    if annotated_warped is not None:
+                        with self.frame_lock:
+                            self.latest_warped = annotated_warped
+                            self._warped_seq += 1
             except Exception as e:
                 self.logger.log("WARN", f"HUD/vision loop error: {e}")
 
-            self._update_sim_view()
-            time.sleep(0.04)  # ~25 FPS
+            time.sleep(self.frame_interval_sec)
 
     def _open_camera(self):
-        """Attempts opening the selected camera device."""
+        """Attempts opening the selected V4L2 camera device with 1-frame buffer."""
         try:
             if self.cap is not None:
                 try:
@@ -526,21 +457,20 @@ class AutonomousSystemManager:
             dev_path = f"/dev/video{self.camera_idx}"
             if not os.path.exists(dev_path):
                 self.camera_connected = False
-                self.logger.log("WARN", f"Device {dev_path} not found on host.")
                 return
 
             self.cap = cv2.VideoCapture(self.camera_idx, cv2.CAP_V4L2)
             if not self.cap.isOpened():
-                # Fallback to default backend
                 self.cap = cv2.VideoCapture(self.camera_idx)
 
             if self.cap.isOpened():
                 self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
                 self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-                for _ in range(3):
+                self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                for _ in range(2):
                     self.cap.read()
                 self.camera_connected = True
-                self.logger.log("SUCCESS", f"Camera active on {dev_path}")
+                self.logger.log("SUCCESS", f"Camera active on {dev_path} (640x480)")
             else:
                 self.camera_connected = False
                 self.logger.log("WARN", f"Failed to capture frames from {dev_path}")
@@ -562,9 +492,11 @@ class AutonomousSystemManager:
                 self.cap = None
             self.camera_idx = new_idx
             self.is_locked = False
-            self.locked_frame = None
             self.latest_frame = None
+            self.latest_hud_frame = None
             self.latest_warped = None
+            self._hud_seq += 1
+            self._warped_seq += 1
             self.camera_connected = False
 
         self._open_camera()
@@ -574,8 +506,8 @@ class AutonomousSystemManager:
     @staticmethod
     def _load_cube_grasp_config(hw_yaml: str) -> Tuple[int, float]:
         """Loads full-close claw clamp tick and cube center Z from xarm_hardware.yaml."""
-        clamp_tick = 750  # Full close so objects are gripped firmly without slipping
-        center_z = 22.5   # Default for 45.0 mm tall cube
+        clamp_tick = 750
+        center_z = 22.5
         try:
             with open(hw_yaml, "r") as f:
                 data = yaml.safe_load(f) or {}
@@ -596,140 +528,65 @@ class AutonomousSystemManager:
             pass
         return clamp_tick, center_z
 
-    def snap_and_lock(self):
-        """Manually captures a frame into the multi-frame buffer and updates consensus (never auto-snaps)."""
+    def snap_and_lock(self) -> bool:
+        """Captures a frame into the in-RAM consensus buffer (no SD card writes)."""
         with self.frame_lock:
             if self.latest_frame is None:
                 self.logger.log("WARN", "No camera frame available to capture.")
                 return False
             frame = self.latest_frame.copy()
 
-        marker_status = self.pipeline.verify_aruco_markers(frame)
+        aruco_res = self.pipeline.detect_aruco_markers(frame)
+        marker_status = self.pipeline.verify_aruco_markers(frame, precomputed_aruco=aruco_res)
         all_ok = bool(marker_status.get("all_detected", False))
         if all_ok:
-            self.pipeline.compute_camera_extrinsics(frame)
-        warped_cap, ann_cap, cubes = self.pipeline.process_frame(frame, draw_grid=True)
-
-        # Save raw + annotated capture to data/captured_frames/
-        cap_dir = os.path.join(repo_root, "data", "captured_frames")
-        os.makedirs(cap_dir, exist_ok=True)
+            self.pipeline.compute_camera_extrinsics(frame, precomputed_aruco=aruco_res)
+        _, ann_cap, cubes = self.pipeline.process_frame(frame, draw_grid=True, precomputed_aruco=aruco_res)
 
         with self.frame_lock:
+            if len(self.captured_frames) >= self.target_capture_count:
+                self.captured_frames.pop(0)
             self.captured_frames.append({
-                "frame": frame,
-                "warped": warped_cap,
                 "cubes": cubes,
                 "all_markers": all_ok,
                 "timestamp": time.time(),
             })
-            self.locked_frame = frame
             cap_idx = len(self.captured_frames)
-            if cap_idx >= self.target_capture_count:
-                self.is_locked = True
-
-        try:
-            cv2.imwrite(os.path.join(cap_dir, f"capture_{cap_idx}_raw.png"), frame)
             if ann_cap is not None:
-                cv2.imwrite(os.path.join(cap_dir, f"capture_{cap_idx}_warped.png"), ann_cap)
-        except Exception as e:
-            self.logger.log("WARN", f"Could not save captured image #{cap_idx}: {e}")
+                overlay = ann_cap.copy()
+                if cap_idx >= self.target_capture_count:
+                    self.is_locked = True
+                    cv2.rectangle(overlay, (0, 0), (overlay.shape[1], 40), (16, 185, 129), -1)
+                    cv2.putText(
+                        overlay,
+                        f"LOCKED ({cap_idx}/{self.target_capture_count}f) - READY",
+                        (20, 26),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2, cv2.LINE_AA
+                    )
+                self.latest_warped = overlay
+                self._warped_seq += 1
+            elif cap_idx >= self.target_capture_count:
+                self.is_locked = True
 
         self.logger.log(
             "STAGE",
-            f"Captured & saved frame {cap_idx}/{self.target_capture_count} "
+            f"Captured frame {cap_idx}/{self.target_capture_count} in RAM "
             f"(Markers: {'4/4' if all_ok else 'Partial'}, Raw cubes: {len(cubes)})."
         )
         self.compute_optimal_consensus()
-        self.sync_digital_twin()
         if self.is_locked:
-            self.logger.log("SUCCESS", "All 4 frames captured — switched feed to 3D Simulation! You may now remove the camera.")
+            self.logger.log("SUCCESS", "All 4 frames captured & locked — live vision paused to save CPU.")
         return True
 
-    def load_saved_captures(self, cap_dir: Optional[str] = None) -> bool:
-        """Loads previously saved capture_*_raw.png images and runs consensus pipeline without needing the camera."""
-        if cap_dir is None:
-            cap_dir = os.path.join(repo_root, "data", "captured_frames")
-
-        raw_files = sorted(glob.glob(os.path.join(cap_dir, "capture_*_raw.png")))
-        if not raw_files:
-            self.logger.log("WARN", f"No saved capture_*_raw.png files found in {cap_dir}.")
-            return False
-
-        # Optional cached homography fallback (e.g., if markers had HUD overlay on saved frame)
-        h_json = os.path.join(cap_dir, "homography.json")
-        saved_h = None
-        if os.path.exists(h_json):
-            try:
-                with open(h_json, "r") as f:
-                    h_data = json.load(f)
-                mat = h_data.get("H_matrix")
-                if mat:
-                    saved_h = np.array(mat, dtype=np.float32).reshape((3, 3))
-            except Exception as e:
-                self.logger.log("WARN", f"Could not load saved homography.json: {e}")
-
-        loaded_entries = []
-        last_warped_ann = None
-        last_frame = None
-        for idx, fpath in enumerate(raw_files, start=1):
-            frame = cv2.imread(fpath)
-            if frame is None:
-                continue
-            marker_status = self.pipeline.verify_aruco_markers(frame)
-            all_ok = bool(marker_status.get("all_detected", False))
-            if not all_ok and saved_h is not None:
-                self.pipeline.H_matrix = saved_h
-                self.pipeline.lock_homography(True)
-            else:
-                self.pipeline.lock_homography(False)
-                self.pipeline.compute_camera_extrinsics(frame)
-
-            warped_cap, ann_cap, cubes = self.pipeline.process_frame(frame, draw_grid=True)
-            loaded_entries.append({
-                "frame": frame,
-                "warped": warped_cap,
-                "cubes": cubes,
-                "all_markers": all_ok or (saved_h is not None),
-                "timestamp": time.time(),
-            })
-            last_frame = frame
-            if ann_cap is not None:
-                last_warped_ann = ann_cap
-            self.logger.log(
-                "INFO",
-                f"Loaded {os.path.basename(fpath)} ({idx}/{len(raw_files)}): detected {len(cubes)} cube(s)."
-            )
-
-        self.pipeline.lock_homography(False)
-        if not loaded_entries:
-            self.logger.log("WARN", "Failed to decode any saved capture images.")
-            return False
-
-        with self.frame_lock:
-            self.captured_frames = loaded_entries
-            self.locked_frame = last_frame
-            self.latest_frame = last_frame
-            if last_warped_ann is not None:
-                self.latest_warped = last_warped_ann
-            self.is_locked = True
-            self.all_markers_locked = True
-            self.alignment_quality_pct = 95
-
-        self.compute_optimal_consensus()
-        self.sync_digital_twin()
-        self.logger.log("SUCCESS", f"Loaded {len(loaded_entries)} saved frame(s) — ready to sort without camera!")
-        return True
-
-    def lock_and_simulate(self):
-        """Locks current captured consensus (e.g. after 3 frames) and switches feed to 3D Simulation."""
+    def lock_captures(self) -> bool:
+        """Locks current captured consensus (e.g. after 1-3 frames) and pauses live camera processing."""
         with self.frame_lock:
             if not self.captured_frames:
                 self.logger.log("WARN", "Capture at least 1 frame (Spacebar) before locking.")
                 return False
             self.is_locked = True
         self.compute_optimal_consensus()
-        self.sync_digital_twin()
-        self.logger.log("SUCCESS", f"Locked {len(self.captured_frames)} captured frame(s) — Simulation active!")
+        self.logger.log("SUCCESS", f"Locked {len(self.captured_frames)} captured frame(s) — ready to sort!")
         return True
 
     @staticmethod
@@ -750,7 +607,6 @@ class AutonomousSystemManager:
             self.scan_arena_targets()
             return
 
-        # Prefer frames where all 4 ArUco markers locked; fall back to all if none had 4/4
         valid_entries = [e for e in entries if e["all_markers"]] or entries
         per_frame_cubes = []
         for entry in valid_entries:
@@ -762,73 +618,64 @@ class AutonomousSystemManager:
 
         queue = build_multiframe_consensus_queue(per_frame_cubes, self.params)
         self.target_queue = queue
-        self.sim_cubes = [
-            {
-                "id": i,
-                "x": t["world_x"],
-                "y": t["world_y"],
-                "z": t["world_z"],
-                "color": t["color"],
-                "state": "in_cell",
-            }
-            for i, t in enumerate(queue)
-        ]
-        self._update_sim_view()
 
         if queue:
             self.logger.log(
                 "SUCCESS",
-                f"Optimal consensus computed from {len(valid_entries)}/{len(entries)} frame(s): "
-                f"{len(queue)} cube(s) locked."
+                f"Consensus computed from {len(valid_entries)}/{len(entries)} frame(s): {len(queue)} cube(s) locked."
             )
             for idx, t in enumerate(queue):
                 self.logger.log(
                     "INFO",
                     f"  Target #{idx+1}: {t['color'].upper()} @ "
                     f"(X={t['world_x']:.1f}, Y={t['world_y']:.1f}, Z={t['world_z']:.1f}) -> "
-                    f"r={t['reach_r']:.1f}mm ({t['observations']}/{len(valid_entries)} frames, "
-                    f"σ={t['std_mm']:.1f}mm)"
+                    f"r={t['reach_r']:.1f}mm ({t['observations']}/{len(valid_entries)} frames, σ={t['std_mm']:.1f}mm)"
                 )
         else:
             self.logger.log("WARN", f"No Red/Green cubes detected across {len(entries)} captured frame(s).")
 
     def unlock_camera(self):
-        """Clears captured multi-frame buffer and resumes live camera feed."""
+        """Clears captured multi-frame buffer and resumes live camera feed (slots persist until Reset Slots)."""
         with self.frame_lock:
             self.is_locked = False
-            self.locked_frame = None
             self.captured_frames.clear()
             self.target_queue = []
-            self.sim_cubes = []
             self.detected_cubes = []
         self.logger.log("INFO", "Captures cleared; resumed live camera feed.")
 
+    def reset_slots(self):
+        """Resets occupied red/green container placement slots back to 0/4."""
+        self.slot_manager.reset()
+        self.logger.log("INFO", "Container placement slots reset to 0/4 for Red and Green.")
+
     def scan_arena_targets(self):
-        """Runs perception on current locked or live frame and builds Nearest-First queue."""
+        """Runs perception on current live frame and builds Nearest-First queue."""
         with self.frame_lock:
-            frame = self.locked_frame if (self.is_locked and self.locked_frame is not None) else self.latest_frame
+            frame = self.latest_frame.copy() if self.latest_frame is not None else None
 
         if frame is None:
             self.logger.log("WARN", "Cannot scan: No frame available.")
             return
 
-        warped, annotated, cubes = self.pipeline.process_frame(frame, draw_grid=True)
+        aruco_res = self.pipeline.detect_aruco_markers(frame)
+        _, annotated, cubes = self.pipeline.process_frame(frame, draw_grid=True, precomputed_aruco=aruco_res)
         self.detected_cubes = cubes
+        if annotated is not None:
+            with self.frame_lock:
+                self.latest_warped = annotated
+                self._warped_seq += 1
 
-        # Filter: Reachable Arena & Red/Green targets
         queue = []
         for c in cubes:
-            if c.color not in ("red", "green"):
+            if c.color not in ("red", "green") or not self._is_in_pickup_zone(c):
                 continue
-            if not self._is_in_pickup_zone(c):
-                continue
-
-            r, th_arm, _ = world_to_arm_polar(c.world_x, c.world_y, c.world_z, arm_id="xarm_1", params=self.params)
+            r, th_arm, z_rel = world_to_arm_polar(c.world_x, c.world_y, c.world_z, arm_id="xarm_1", params=self.params)
             queue.append({
                 "color": c.color,
                 "world_x": float(c.world_x),
                 "world_y": float(c.world_y),
                 "world_z": float(c.world_z),
+                "z_rel": float(z_rel),
                 "reach_r": float(r),
                 "theta_arm": float(th_arm),
                 "roll_tick": int(c.gripper_roll_tick),
@@ -836,72 +683,14 @@ class AutonomousSystemManager:
                 "dest_container": "red" if c.color == "red" else "green",
             })
 
-        # Nearest-First policy
         queue.sort(key=lambda item: item["reach_r"])
         self.target_queue = queue
         self.last_pick_error = None
-        self.sim_cubes = [
-            {
-                "id": i,
-                "x": t["world_x"],
-                "y": t["world_y"],
-                "z": t["world_z"],
-                "color": t["color"],
-                "state": "in_cell",
-            }
-            for i, t in enumerate(queue)
-        ]
-        self._update_sim_view()
 
         self.logger.log("SUCCESS", f"Scanned arena: {len(queue)} valid targets in Golden Zone.")
         for idx, t in enumerate(queue):
             roll_note = " (90° Roll)" if t["roll_tick"] == 130 else ""
             self.logger.log("INFO", f"  Target #{idx+1}: {t['color'].upper()} @ (X={t['world_x']:.1f}, Y={t['world_y']:.1f}) -> r={t['reach_r']:.1f}mm{roll_note}")
-
-    def sync_digital_twin(self):
-        """Mirrors detected physical cubes into RViz simulation and updates digital twin."""
-        if not self.target_queue:
-            self.logger.log("WARN", "No targets in queue to mirror into digital twin.")
-            return
-
-        # 1. Publish to ROS 2 if available
-        if self.ros_pub_objects is not None and rclpy is not None:
-            try:
-                objects_payload = []
-                for t in self.target_queue:
-                    objects_payload.append({
-                        "color": t["color"],
-                        "world_x_mm": t["world_x"],
-                        "world_y_mm": t["world_y"],
-                        "world_z_mm": t["world_z"],
-                        "target_r_mm": t["reach_r"],
-                        "target_theta_deg": t["theta_arm"],
-                        "gripper_roll_tick": t["roll_tick"],
-                        "targetable": True,
-                    })
-
-                msg = String()
-                msg.data = json.dumps({
-                    "source": "dashboard",
-                    "sync_replace": True,
-                    "objects": objects_payload,
-                })
-                self.ros_pub_objects.publish(msg)
-                self.logger.log("SUCCESS", f"Mirrored {len(self.target_queue)} cubes into ROS 2 Digital Twin (/vision/detected_objects).")
-            except Exception as e:
-                self.logger.log("WARN", f"ROS 2 sync error: {e}")
-
-        # 2. Update multi-view renderer snapshot
-        try:
-            cubes_sim = [{"x": t["world_x"], "y": t["world_y"], "z": t["world_z"], "color": t["color"]} for t in self.target_queue]
-            self.sim_renderer.render_multiview_dashboard(
-                joint_ticks=self.current_joint_ticks,
-                cubes=cubes_sim,
-                status_text="Synchronized with Physical Camera Scan",
-            )
-            self.logger.log("SUCCESS", "Updated 3D digital twin multi-perspective inspection rendering.")
-        except Exception as e:
-            self.logger.log("WARN", f"Sim render error: {e}")
 
     def connect_driver(self) -> bool:
         """Connects to physical xArm if not already connected."""
@@ -951,27 +740,16 @@ class AutonomousSystemManager:
     ) -> Tuple[bool, Optional[float]]:
         """Checks if another unpicked cube lies within min_clearance_mm of (target_x, target_y)."""
         nearest_dist: Optional[float] = None
-        candidates: List[Tuple[float, float]] = [
-            (float(item["world_x"]), float(item["world_y"]))
-            for item in self.target_queue
-        ]
-        for sc in self.sim_cubes:
-            if sc.get("state") == "in_cell":
-                cx, cy = float(sc["x"]), float(sc["y"])
-                # Ignore the active target itself (within 15mm of target center)
-                if math.hypot(cx - target_x, cy - target_y) > 15.0:
-                    candidates.append((cx, cy))
-
-        for cx, cy in candidates:
+        for item in self.target_queue:
+            cx, cy = float(item["world_x"]), float(item["world_y"])
             d = math.hypot(cx - target_x, cy - target_y)
             if 15.0 < d < min_clearance_mm:
                 if nearest_dist is None or d < nearest_dist:
                     nearest_dist = d
-
         return (nearest_dist is not None), nearest_dist
 
     def execute_pick_target(self, target: Dict[str, Any]):
-        """Executes the 7-phase top-down plunge trajectory for a single target."""
+        """Executes the 7-phase top-down plunge trajectory with non-overlapping placement slots."""
         self.active_target = target
         self.is_executing = True
         self.last_pick_error = None
@@ -980,108 +758,74 @@ class AutonomousSystemManager:
         r = target["reach_r"]
         theta = target["theta_arm"]
         aspect_ratio = float(target.get("aspect_ratio", 1.0))
-        # Only rotate claw grip for near-field top-down picks (r < 195mm) or elongated blocks
         roll_tick = int(target["roll_tick"]) if (r < 195.0 or aspect_ratio >= 1.25) else 500
         dest = target["dest_container"]
 
         self.logger.log("STAGE", f"Executing Sort for {color.upper()} Block at r={r:.1f}mm, th={theta:+.1f}°")
 
-        # Load drop container pose
-        drop_target = get_compartment_target(color=color, arm_id="xarm_1")
-        drop_ticks = drop_target.get("ik_ticks", {1: 250, 2: 500, 3: 450, 4: 250, 5: 650, 6: 650 if color == "red" else 354})
-
-        # Locate matching cube in sim_cubes so simulation animates exact cube pickup/drop
-        sim_cube = None
-        best_d = 40.0
-        for sc in self.sim_cubes:
-            if sc.get("state") == "in_cell" and sc.get("color") == color:
-                d = math.hypot(sc["x"] - target["world_x"], sc["y"] - target["world_y"])
-                if d < best_d:
-                    best_d = d
-                    sim_cube = sc
-
         def dispatch(ticks: Dict[int, int], move_time_ms: int = 600):
             if not self.is_executing:
                 return
-            start_ticks = dict(self.current_joint_ticks)
+            self.current_joint_ticks = dict(ticks)
             if not self.dry_run and self.driver and self.driver.is_connected:
                 self.driver.set_servo_positions(ticks, duration_ms=move_time_ms)
-
-            # Interpolate joint ticks at ~20 Hz so Web 3D Digital Twin & RViz2 animate smoothly
-            steps = max(1, int(round(move_time_ms / 50.0)))
-            dt = (move_time_ms / 1000.0) / steps
-            for s in range(1, steps + 1):
-                if not self.is_executing:
-                    return
-                alpha = s / float(steps)
-                interp = {
-                    mid: int(round(start_ticks.get(mid, 500) + alpha * (ticks.get(mid, start_ticks.get(mid, 500)) - start_ticks.get(mid, 500))))
-                    for mid in range(1, 7)
-                }
-                self.current_joint_ticks = interp
-                if sim_cube is not None and sim_cube.get("state") == "grabbed":
-                    fk = self.sim_renderer.geom.compute_joint_positions(interp)
-                    tx, ty, tz = fk["tool_tip"]
-                    sim_cube["x"] = tx
-                    sim_cube["y"] = ty
-                    sim_cube["z"] = max(22.5, tz)
-                self.publish_joint_states()
-                self._update_sim_view()
-                time.sleep(dt)
-            time.sleep(0.08)
+            time.sleep((move_time_ms / 1000.0) + 0.08)
 
         try:
-            # Phase 1: Overhead Hover Standoff (Z = 80 mm clears 45 mm cube + 18 mm fingertip)
+            # Phase 1: Overhead Hover Standoff
             self.trajectory_step = "hover"
             standoff_ik = solve_ik(r=r, theta=theta, z=80.0, roll_tick=roll_tick, params=self.params, compensate_sag=True)
-            if standoff_ik.success:
-                ticks = dict(standoff_ik.ticks)
-                ticks[1] = self.open_claw_tick  # Fully open claw before approaching
-                self.logger.log("INFO", f"  Phase 1: Overhead Standoff (Z=80mm) -> Ticks {ticks}")
-                dispatch(ticks, 750)
+            if not standoff_ik.success:
+                self.last_pick_error = f"Standoff IK failed: {standoff_ik.message}"
+                self.logger.log("ERROR", f"  {self.last_pick_error}")
+                self.trajectory_step = "idle"
+                return
+            ticks = dict(standoff_ik.ticks)
+            ticks[1] = self.open_claw_tick
+            self.logger.log("INFO", f"  Phase 1: Overhead Standoff (Z=80mm) -> Ticks {ticks}")
+            dispatch(ticks, 750)
 
-            # Phase 2: Pure Vertical Plunge (arm-relative Z centered lower on cube body so pads don't graze top rim)
+            # Phase 2: Pure Vertical Plunge
             base_pick_z = float(target.get("z_rel", float(target.get("world_z", self.cube_center_z_mm)) - 5.0))
             pick_z = max(14.0, base_pick_z - 1.5)
             self.trajectory_step = "plunge"
             pick_ik = solve_ik(r=r, theta=theta, z=pick_z, roll_tick=roll_tick, params=self.params, compensate_sag=True)
-            if pick_ik.success:
-                ticks = dict(pick_ik.ticks)
-                ticks[1] = self.open_claw_tick  # Keep claw fully open for plunge
-                self.logger.log("INFO", f"  Phase 2: Vertical Plunge (Z_rel={pick_z:.1f}mm, Roll={roll_tick}) -> Ticks {ticks}")
-                dispatch(ticks, 700)
+            if not pick_ik.success:
+                self.last_pick_error = f"Pick IK failed: {pick_ik.message}"
+                self.logger.log("ERROR", f"  {self.last_pick_error}")
+                self.trajectory_step = "idle"
+                return
+            ticks = dict(pick_ik.ticks)
+            ticks[1] = self.open_claw_tick
+            self.logger.log("INFO", f"  Phase 2: Vertical Plunge (Z_rel={pick_z:.1f}mm, Roll={roll_tick}) -> Ticks {ticks}")
+            dispatch(ticks, 700)
 
-                # Closed-loop potentiometer micro-trim (neutralizes +-5 tick servo deadband/backlash)
-                if not self.dry_run and self.driver and self.driver.is_connected:
-                    time.sleep(0.10)
-                    actual_pos = self.driver.get_servo_positions()
-                    if actual_pos:
-                        min_safe = self.params.min_safe_ticks or {i: 150 for i in range(1, 7)}
-                        max_safe = self.params.max_safe_ticks or {i: 850 for i in range(1, 7)}
-                        trim_ticks = dict(ticks)
-                        max_err = 0
-                        for mid in (3, 4, 5, 6):
-                            err = int(ticks[mid]) - int(actual_pos.get(mid, ticks[mid]))
-                            if abs(err) >= 2:
-                                corr = max(-12, min(12, err))
-                                trim_ticks[mid] = max(min_safe.get(mid, 150), min(max_safe.get(mid, 850), ticks[mid] + corr))
-                                max_err = max(max_err, abs(err))
-                        if max_err >= 2:
-                            self.logger.log("INFO", f"  Closed-loop trim (max err {max_err} ticks) -> {trim_ticks}")
-                            dispatch(trim_ticks, 220)
-                            time.sleep(0.10)
-                    else:
-                        time.sleep(0.08)
+            if not self.dry_run and self.driver and self.driver.is_connected:
+                time.sleep(0.10)
+                actual_pos = self.driver.get_servo_positions()
+                if actual_pos:
+                    min_safe = self.params.min_safe_ticks or {i: 150 for i in range(1, 7)}
+                    max_safe = self.params.max_safe_ticks or {i: 850 for i in range(1, 7)}
+                    trim_ticks = dict(ticks)
+                    max_err = 0
+                    for mid in (3, 4, 5, 6):
+                        err = int(ticks[mid]) - int(actual_pos.get(mid, ticks[mid]))
+                        if abs(err) >= 2:
+                            corr = max(-12, min(12, err))
+                            trim_ticks[mid] = max(min_safe.get(mid, 150), min(max_safe.get(mid, 850), ticks[mid] + corr))
+                            max_err = max(max_err, abs(err))
+                    if max_err >= 2:
+                        self.logger.log("INFO", f"  Closed-loop trim (max err {max_err} ticks) -> {trim_ticks}")
+                        dispatch(trim_ticks, 220)
+                        time.sleep(0.10)
 
-            # Phase 3: Firm Clamping (full close so object is held securely)
+            # Phase 3: Firm Clamping
             self.trajectory_step = "clamp"
             clamp_ticks = dict(self.current_joint_ticks)
             clamp_ticks[1] = self.clamp_claw_tick
             self.logger.log("INFO", f"  Phase 3: Firm Grip Clamping at {self.clamp_claw_tick} ticks")
             dispatch(clamp_ticks, 600)
 
-            # Verify grasp via dedicated Motor 1 readback (250ms timeout for 9600 baud UART);
-            # allow at most 1 retry only if no nearby cube could be displaced.
             empty_threshold = 650
 
             def _read_m1_position(label: str) -> Optional[int]:
@@ -1090,15 +834,11 @@ class AutonomousSystemManager:
                     pos_map = self.driver.get_servo_positions() or {}
                     pos = pos_map.get(1)
                 self.logger.log("INFO", f"  {label}: Motor 1 readback = {pos} ticks (empty >= {empty_threshold})")
-                if pos is None:
-                    self.logger.log("WARN", f"  {label}: Motor 1 readback returned None (check hidraw/UART).")
                 return int(pos) if pos is not None else None
 
             def _abort_empty_pick(msg: str):
                 self.last_pick_error = msg
                 self.logger.log("ERROR", f"  {msg}")
-                if sim_cube is not None:
-                    sim_cube["state"] = "in_cell"
                 reopen_ticks = dict(self.current_joint_ticks)
                 reopen_ticks[1] = self.open_claw_tick
                 dispatch(reopen_ticks, 300)
@@ -1120,7 +860,6 @@ class AutonomousSystemManager:
                         )
                         return
 
-                    # Strictly limited to 1 retry when workspace around cube is clear
                     retry_z = max(12.5, pick_z - 2.0)
                     self.logger.log("WARN", f"  Empty claw (M1={m1_actual}>={empty_threshold}); retrying once at Z_rel={retry_z:.1f}mm...")
                     reopen_ticks = dict(self.current_joint_ticks)
@@ -1138,16 +877,11 @@ class AutonomousSystemManager:
                         time.sleep(0.10)
                         m1_retry = _read_m1_position("Retry grip verify")
                         if m1_retry is not None and m1_retry >= empty_threshold:
-                            _abort_empty_pick(
-                                f"Could not pick {color.upper()} block after 1 retry (M1={m1_retry} empty)."
-                            )
+                            _abort_empty_pick(f"Could not pick {color.upper()} block after 1 retry (M1={m1_retry} empty).")
                             return
                         self.logger.log("SUCCESS", f"  Retry grasp confirmed (M1={m1_retry} ticks).")
 
-            if sim_cube is not None:
-                sim_cube["state"] = "grabbed"
-
-            # Phase 4: Vertical Extraction Lift (Z = 90 mm)
+            # Phase 4: Vertical Extraction Lift
             self.trajectory_step = "lift"
             lift_ik = solve_ik(r=r, theta=theta, z=90.0, roll_tick=roll_tick, params=self.params, compensate_sag=True)
             if lift_ik.success:
@@ -1156,20 +890,36 @@ class AutonomousSystemManager:
                 self.logger.log("INFO", "  Phase 4: Vertical Lift to Z=90mm")
                 dispatch(ticks, 600)
 
-            # Post-lift check catches edge/corner pinches that passed Phase 3 clamp but slipped on liftoff
             if not self.dry_run and self.driver and self.driver.is_connected:
                 time.sleep(0.08)
                 m1_lift = _read_m1_position("Post-lift grip verify")
                 if m1_lift is not None and m1_lift >= empty_threshold:
-                    _abort_empty_pick(
-                        f"Could not pick {color.upper()} block (slipped during lift, M1={m1_lift} empty)."
-                    )
+                    _abort_empty_pick(f"Could not pick {color.upper()} block (slipped during lift, M1={m1_lift} empty).")
                     return
+
+            # Allocate distinct non-overlapping container slot only after grasp is confirmed
+            slot_idx, dx_slot, dy_slot = self.slot_manager.allocate_slot(color)
+            drop_target = get_compartment_target(
+                color=color,
+                arm_id="xarm_1",
+                slot_offset_xy=(dx_slot, dy_slot),
+                slot_index=slot_idx,
+            )
+            drop_ticks = (
+                drop_target.get("ik_ticks")
+                if drop_target
+                else {1: 250, 2: 500, 3: 140, 4: 629, 5: 347, 6: 650 if color == "red" else 354}
+            )
+            slot_world = drop_target["world_xyz"] if drop_target else {"x": 0.0, "y": 0.0, "z": 45.0}
 
             # Phase 5: High Rear-Facing Transit Over Shoulder
             self.trajectory_step = "rear"
             transit_ticks = {1: self.clamp_claw_tick, 2: 500, 3: 350, 4: 500, 5: 450, 6: drop_ticks[6]}
-            self.logger.log("INFO", f"  Phase 5: High Overhead Rear Transit -> Base Yaw: {drop_ticks[6]}")
+            self.logger.log(
+                "INFO",
+                f"  Phase 5: Rear Transit -> {dest.upper()} Slot #{slot_idx + 1} "
+                f"(X={slot_world['x']:.1f}, Y={slot_world['y']:.1f}, M6={drop_ticks[6]})"
+            )
             dispatch(transit_ticks, 700)
 
             # Phase 6: Container Descent & Release
@@ -1178,13 +928,12 @@ class AutonomousSystemManager:
             target_drop[1] = self.clamp_claw_tick
             dispatch(target_drop, 650)
 
-            target_drop[1] = self.open_claw_tick  # Fully open claw
-            if sim_cube is not None:
-                sim_cube["state"] = "placed"
-                sim_cube["x"] = 50.0 if color == "red" else 300.0
-                sim_cube["y"] = 550.0
-                sim_cube["z"] = 45.0
-            self.logger.log("SUCCESS", f"  Phase 6: Released into {dest.upper()} Container Box.")
+            target_drop[1] = self.open_claw_tick
+            self.logger.log(
+                "SUCCESS",
+                f"  Phase 6: Released into {dest.upper()} Slot #{slot_idx + 1} "
+                f"({self.slot_manager.get_occupied_count(color)}/{self.slot_manager.capacity_per_color})."
+            )
             dispatch(target_drop, 350)
 
             # Phase 7: Home Pose Reset
@@ -1233,8 +982,8 @@ class AutonomousSystemManager:
             while self.target_queue and self.running:
                 target = self.target_queue.pop(0)
                 self.execute_pick_target(target)
-                time.sleep(0.5)
-            self.logger.log("SUCCESS", "All scheduled targets completed successfully!")
+                time.sleep(0.4)
+            self.logger.log("SUCCESS", "All scheduled targets completed!")
 
         threading.Thread(target=run_all, daemon=True).start()
 
@@ -1255,7 +1004,7 @@ class AutonomousSystemManager:
         self.connect_driver()
         if self.driver is not None:
             self.driver.is_estopped = False
-        home_ticks = {1: 250, 2: 500, 3: 500, 4: 500, 5: 500, 6: 500}
+        home_ticks = {1: self.open_claw_tick, 2: 500, 3: 500, 4: 500, 5: 500, 6: 500}
         self.current_joint_ticks = dict(home_ticks)
         if not self.dry_run and self.driver and self.driver.is_connected:
             self.driver.set_servo_positions(home_ticks, duration_ms=750)
@@ -1266,13 +1015,9 @@ class AutonomousSystemManager:
 MANAGER: Optional[AutonomousSystemManager] = None
 
 
-# -----------------------------------------------------------------------------
-# HTTP Request Handler & MJPEG Stream Generator
-# -----------------------------------------------------------------------------
 class DashboardHTTPHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format, *args):
-        # Silence verbose standard HTTP request logs
         return
 
     def do_GET(self):
@@ -1300,6 +1045,8 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             cams = get_available_cameras()
+            if MANAGER:
+                MANAGER.available_cameras_cache = cams
             payload = {
                 "active_camera_idx": MANAGER.camera_idx if MANAGER else 0,
                 "cameras": cams,
@@ -1313,7 +1060,7 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
 
-            cams = get_available_cameras()
+            cams = MANAGER.available_cameras_cache if (MANAGER and MANAGER.available_cameras_cache) else []
             active_cam = next((c for c in cams if c["index"] == (MANAGER.camera_idx if MANAGER else 0)), None)
 
             status_payload = {
@@ -1332,13 +1079,14 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                 "target_capture_count": MANAGER.target_capture_count if MANAGER else 4,
                 "alignment_quality_pct": MANAGER.alignment_quality_pct if MANAGER else 0,
                 "align_prompts": MANAGER.align_prompts if MANAGER else [],
-                "clamp_claw_tick": MANAGER.clamp_claw_tick if MANAGER else 580,
+                "clamp_claw_tick": MANAGER.clamp_claw_tick if MANAGER else 750,
                 "cube_center_z_mm": MANAGER.cube_center_z_mm if MANAGER else 22.5,
                 "all_markers_locked": MANAGER.all_markers_locked if MANAGER else False,
                 "camera_height_mm": MANAGER.camera_height_mm if MANAGER else None,
                 "depression_angle_deg": MANAGER.depression_angle_deg if MANAGER else None,
                 "aruco_reports": MANAGER.aruco_reports if MANAGER else {},
                 "target_queue": MANAGER.target_queue if MANAGER else [],
+                "slot_status": MANAGER.slot_manager.get_status() if MANAGER else {"red": {"occupied": 0, "capacity": 4}, "green": {"occupied": 0, "capacity": 4}},
                 "trajectory_step": MANAGER.trajectory_step if MANAGER else "idle",
                 "is_executing": MANAGER.is_executing if MANAGER else False,
                 "last_pick_error": MANAGER.last_pick_error if MANAGER else None,
@@ -1347,7 +1095,7 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             self.wfile.write(json.dumps(status_payload).encode("utf-8"))
             return
 
-        elif path in ("/stream/camera", "/stream/warped", "/stream/sim"):
+        elif path in ("/stream/camera", "/stream/warped"):
             self.handle_mjpeg_stream(path)
             return
 
@@ -1366,20 +1114,18 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                 res = {"success": True, "message": f"Action {action} processed"}
                 if action in ("snap_and_lock", "capture_frame"):
                     MANAGER.snap_and_lock()
-                elif action == "load_saved":
-                    MANAGER.load_saved_captures()
-                elif action == "lock_and_simulate":
-                    MANAGER.lock_and_simulate()
+                elif action == "lock_captures":
+                    MANAGER.lock_captures()
                 elif action in ("unlock_camera", "clear_captures"):
                     MANAGER.unlock_camera()
+                elif action == "reset_slots":
+                    MANAGER.reset_slots()
                 elif action in ("switch_camera", "set_camera"):
                     new_idx = int(data.get("camera_idx", data.get("index", 0)))
                     MANAGER.switch_camera(new_idx)
                     res = {"success": True, "message": f"Switched to camera index {new_idx}"}
                 elif action == "scan_arena":
                     MANAGER.scan_arena_targets()
-                elif action == "sync_simulation":
-                    MANAGER.sync_digital_twin()
                 elif action == "sort_next":
                     MANAGER.sort_next()
                 elif action == "sort_all":
@@ -1402,79 +1148,111 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                 self.send_error(500, f"Error processing action: {e}")
 
     def handle_mjpeg_stream(self, path: str):
-        """Generates continuous multipart JPEG stream."""
+        """Generates on-demand multipart JPEG stream with per-frame JPEG caching."""
+        stream_kind = "warped" if path == "/stream/warped" else "camera"
+        if MANAGER:
+            MANAGER.register_viewer(stream_kind, +1)
+
         self.send_response(200)
         self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
         self.send_header("Cache-Control", "no-cache, private")
         self.end_headers()
 
-        while True:
-            try:
-                frame_to_send = None
-                with MANAGER.frame_lock:
-                    if path == "/stream/camera":
-                        if MANAGER.is_locked and MANAGER.latest_sim is not None:
-                            frame_to_send = MANAGER.latest_sim
+        placeholder_jpg: Optional[bytes] = None
+        sleep_sec = MANAGER.frame_interval_sec if MANAGER else 0.1
+
+        try:
+            while MANAGER is None or MANAGER.running:
+                jpeg_bytes: Optional[bytes] = None
+                if MANAGER:
+                    with MANAGER.frame_lock:
+                        if stream_kind == "camera":
+                            if MANAGER.is_locked and MANAGER.latest_warped is not None:
+                                if MANAGER._cached_warped_seq == MANAGER._warped_seq and MANAGER._cached_warped_jpg is not None:
+                                    jpeg_bytes = MANAGER._cached_warped_jpg
+                                else:
+                                    ret, buf = cv2.imencode(".jpg", MANAGER.latest_warped, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+                                    if ret:
+                                        jpeg_bytes = buf.tobytes()
+                                        MANAGER._cached_warped_jpg = jpeg_bytes
+                                        MANAGER._cached_warped_seq = MANAGER._warped_seq
+                            else:
+                                frame = MANAGER.latest_hud_frame if MANAGER.latest_hud_frame is not None else MANAGER.latest_frame
+                                if frame is not None:
+                                    if MANAGER._cached_hud_seq == MANAGER._hud_seq and MANAGER._cached_hud_jpg is not None:
+                                        jpeg_bytes = MANAGER._cached_hud_jpg
+                                    else:
+                                        ret, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+                                        if ret:
+                                            jpeg_bytes = buf.tobytes()
+                                            MANAGER._cached_hud_jpg = jpeg_bytes
+                                            MANAGER._cached_hud_seq = MANAGER._hud_seq
                         else:
-                            frame_to_send = MANAGER.latest_hud_frame if MANAGER.latest_hud_frame is not None else MANAGER.latest_frame
-                    elif path == "/stream/warped":
-                        frame_to_send = MANAGER.latest_warped
-                    elif path == "/stream/sim":
-                        frame_to_send = MANAGER.latest_sim
+                            if MANAGER.latest_warped is not None:
+                                if MANAGER._cached_warped_seq == MANAGER._warped_seq and MANAGER._cached_warped_jpg is not None:
+                                    jpeg_bytes = MANAGER._cached_warped_jpg
+                                else:
+                                    ret, buf = cv2.imencode(".jpg", MANAGER.latest_warped, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+                                    if ret:
+                                        jpeg_bytes = buf.tobytes()
+                                        MANAGER._cached_warped_jpg = jpeg_bytes
+                                        MANAGER._cached_warped_seq = MANAGER._warped_seq
 
-                if frame_to_send is None:
-                    # Send blank frame placeholder
-                    placeholder = np.full((300, 400, 3), 20, dtype=np.uint8)
-                    cv2.putText(placeholder, "AWAITING FRAME...", (50, 150),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (120, 120, 120), 2)
-                    frame_to_send = placeholder
+                if jpeg_bytes is None:
+                    if placeholder_jpg is None:
+                        placeholder = np.full((300, 400, 3), 20, dtype=np.uint8)
+                        cv2.putText(placeholder, "AWAITING FRAME...", (50, 150),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (120, 120, 120), 2)
+                        ok, buf = cv2.imencode(".jpg", placeholder, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+                        placeholder_jpg = buf.tobytes() if ok else b""
+                    jpeg_bytes = placeholder_jpg
 
-                ret, jpeg = cv2.imencode(".jpg", frame_to_send, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
-                if ret:
+                if jpeg_bytes:
                     self.wfile.write(b"--frame\r\n")
                     self.send_header("Content-Type", "image/jpeg")
-                    self.send_header("Content-Length", str(len(jpeg)))
+                    self.send_header("Content-Length", str(len(jpeg_bytes)))
                     self.end_headers()
-                    self.wfile.write(jpeg.tobytes())
+                    self.wfile.write(jpeg_bytes)
                     self.wfile.write(b"\r\n")
 
-                time.sleep(0.05)  # 20 FPS
-            except (BrokenPipeError, ConnectionResetError):
-                break
-            except Exception:
-                time.sleep(0.1)
+                time.sleep(sleep_sec)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            if MANAGER:
+                MANAGER.register_viewer(stream_kind, -1)
+
+
+def _get_local_ips() -> List[str]:
+    ips: List[str] = []
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        if ip:
+            ips.append(ip)
+    except Exception:
+        pass
+    return ips
 
 
 def main():
     global MANAGER
-    parser = argparse.ArgumentParser(description="xArm 1S Autonomous System Web Dashboard")
+    parser = argparse.ArgumentParser(description="xArm 1S Autonomous System Web Dashboard (RPi 5)")
     parser.add_argument("--port", type=int, default=8080, help="Web server port (default: 8080)")
     parser.add_argument("--camera", type=int, default=0, help="Camera index (default: 0)")
-    parser.add_argument("--serial_port", type=str, default="auto", help="Serial port (default: auto)")
-    parser.add_argument("--dry-run", action="store_true", help="Run in mock simulation mode")
-    parser.add_argument("--rviz", action="store_true", help="Also launch RViz2 digital twin mirror (Docker ROS 2 only)")
-    parser.add_argument("--load-saved", action="store_true", help="Load saved frames from data/captured_frames/ on startup")
+    parser.add_argument("--serial_port", type=str, default="auto", help="Serial/HID port (default: auto)")
+    parser.add_argument("--fps", type=float, default=10.0, help="Vision & MJPEG target FPS (default: 10)")
+    parser.add_argument("--dry-run", action="store_true", help="Run in simulation mode without moving physical servos")
     args = parser.parse_args()
-
-    rviz_proc = None
-    if args.rviz and HAS_ROS2:
-        try:
-            rviz_proc = subprocess.Popen(
-                ["ros2", "launch", "sorting_arm", "simulation.launch.py", "mirror_only:=true", "gui:=true", "default_cubes:=false"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            print("[INFO] Launched RViz2 Digital Twin Mirror in background...")
-        except Exception as e:
-            print(f"[WARN] Could not launch RViz2 mirror: {e}")
 
     MANAGER = AutonomousSystemManager(
         camera_idx=args.camera,
         port=args.serial_port,
         dry_run=args.dry_run,
+        fps=args.fps,
     )
-    if args.load_saved:
-        MANAGER.load_saved_captures()
 
     port = args.port
     server = None
@@ -1490,25 +1268,21 @@ def main():
         print(f"Failed to bind HTTP server to any port near {args.port}.")
         sys.exit(1)
 
-    print("\n" + "=" * 78)
-    print("  🚀 xArm 1S Autonomous Dashboard & Mission Control")
-    print(f"  👉 Web Dashboard URL: http://localhost:{port}")
-    print("  " + "-" * 74)
-    print("  ⚠️  STRICT TWO-ENVIRONMENT EXECUTION POLICY:")
-    print("     • ANY command related to ROS 2 MUST run in Docker: ./docker/run.sh")
-    print("     • ANY Python command MUST run in virtualenv: source venv/bin/activate")
-    print("=" * 78 + "\n")
+    hostname = socket.gethostname()
+    ips = _get_local_ips()
+    print("\n" + "=" * 72)
+    print("  xArm 1S Autonomous Dashboard (Raspberry Pi 5 Standalone)")
+    print(f"  mDNS URL : http://{hostname}.local:{port}")
+    for ip in ips:
+        print(f"  LAN URL  : http://{ip}:{port}")
+    print(f"  Local URL: http://localhost:{port}")
+    print("=" * 72 + "\n")
 
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nShutting down dashboard...")
     finally:
-        if rviz_proc is not None:
-            try:
-                rviz_proc.terminate()
-            except Exception:
-                pass
         if MANAGER:
             MANAGER.running = False
             if MANAGER.cap:
