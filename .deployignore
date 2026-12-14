@@ -1,0 +1,21 @@
+# Git & VCS
+.git/
+.gitignore
+.gitattributes
+
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+venv/
+.venv/
+
+# Logs & OS artifacts
+*.log
+.DS_Store
+
+# RPi-local calibration & runtime files (preserve on RPi)
+config/camera_calibration.yaml
+config/camera_alignment.json
+.robot_calibration.json
