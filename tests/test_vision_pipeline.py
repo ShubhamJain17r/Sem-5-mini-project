@@ -231,18 +231,33 @@ def test_phase1_phase2_ik_bridge():
         assert 100 <= drop["drop_yaw_tick"] <= 900 or drop["ik_success"], "Invalid drop yaw tick"
 
 
-def test_rectangular_block_wrist_roll():
-    """Verify that elongated rectangular blocks along X receive roll_tick=130 and along Y receive 500."""
+def test_wrist_roll_locked_level_always():
+    """Verify Motor 2 (wrist_roll) stays permanently locked at 500 regardless of aspect, angle, or radius."""
     pipeline = ArenaVisionPipeline(config_dir=os.path.join(repo_root, "config"))
-    img = np.zeros((pipeline.rect_h, pipeline.rect_w, 3), dtype=np.uint8)
-    # Draw green rectangle at center (Col 3, Row 8 -> u=300, v=250)
-    # Elongated horizontally: width=100px (~50mm), height=60px (~30mm), area=6000px
-    cv2.rectangle(img, (250, 220), (350, 280), (0, 255, 0), -1)
-    cubes = pipeline.detect_cubes(img)
-    assert len(cubes) >= 1, f"Expected 1 detected block, found {len(cubes)}"
-    c = cubes[0]
-    assert c.color == "green"
-    assert c.gripper_roll_tick == 130, f"Expected roll 130 for horizontal block, got {c.gripper_roll_tick}"
+
+    # 1. Horizontal elongated green block -> roll stays 500 (no 90 deg wrist gymnastics)
+    img_horiz = np.zeros((pipeline.rect_h, pipeline.rect_w, 3), dtype=np.uint8)
+    cv2.rectangle(img_horiz, (250, 220), (350, 280), (0, 255, 0), -1)
+    cubes_h = pipeline.detect_cubes(img_horiz)
+    assert len(cubes_h) >= 1
+    assert all(c.gripper_roll_tick == 500 for c in cubes_h)
+
+    # 2. Rotated near square cube -> roll stays 500
+    img_rot = np.zeros((pipeline.rect_h, pipeline.rect_w, 3), dtype=np.uint8)
+    pts = np.array([[262, 72], [338, 72], [338, 148], [262, 148]], dtype=np.float32)
+    M = cv2.getRotationMatrix2D((300, 110), 25.0, 1.0)
+    pts_rot = cv2.transform(pts[None, :, :], M)[0].astype(np.int32)
+    cv2.fillPoly(img_rot, [pts_rot], (0, 255, 0))
+    cubes_rot = pipeline.detect_cubes(img_rot)
+    assert len(cubes_rot) == 1
+    assert cubes_rot[0].gripper_roll_tick == 500
+
+    # 3. Off-midline side-column cube -> roll stays 500
+    img_side = np.zeros((pipeline.rect_h, pipeline.rect_w, 3), dtype=np.uint8)
+    cv2.rectangle(img_side, (342, 72), (418, 148), (0, 255, 0), -1)
+    cubes_side = pipeline.detect_cubes(img_side)
+    assert len(cubes_side) == 1
+    assert cubes_side[0].gripper_roll_tick == 500
 
 
 def test_multiframe_consensus_error_correction():
@@ -283,47 +298,50 @@ def test_multiframe_consensus_error_correction():
     assert by_color["green"]["observations"] == 4
 
 
-def test_square_cube_wrist_roll_alignment():
-    """Verify square cubes (r < 270mm) align wrist roll and very far cubes (r >= 270mm) stay at 500."""
+def test_near_aruco_padded_warp_3d_cube_accuracy():
+    """Verify 25mm padded warp + 0.55x parallax correction localizes 3D cubes near ArUco edges within <2.0mm."""
     pipeline = ArenaVisionPipeline(config_dir=os.path.join(repo_root, "config"))
-    img = np.zeros((pipeline.rect_h, pipeline.rect_w, 3), dtype=np.uint8)
+    K = np.array([[640.0, 0.0, 320.0], [0.0, 640.0, 240.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    pipeline.camera_matrix = K.astype(np.float32)
+    pipeline.dist_coeffs = np.zeros((1, 5), dtype=np.float32)
+    pipeline.calib_width, pipeline.calib_height = 640, 480
+    pipeline.has_calibration = True
 
-    # 1. Near unrotated 75x75px (37.5mm) square on midline (u=300, v=110 -> y=220 -> r=155mm, th=0) -> roll ~500
-    cv2.rectangle(img, (262, 72), (338, 148), (0, 255, 0), -1)
-    cubes_aligned = pipeline.detect_cubes(img)
-    assert len(cubes_aligned) == 1
-    assert cubes_aligned[0].r_mm < 195.0
-    assert abs(cubes_aligned[0].gripper_roll_tick - 500) <= 5
+    def proj(xw, yw, zw):
+        xc, yc, zc = xw - 175.0, -(yw - 150.0), 420.0 - zw
+        return np.array([640.0 * xc / zc + 320.0, 640.0 * yc / zc + 240.0], dtype=np.float32)
 
-    # 2. Near rotated +25 deg square on midline (r=155mm < 195mm) -> roll shifts from 500 within [315, 685]
-    img_rot = np.zeros((pipeline.rect_h, pipeline.rect_w, 3), dtype=np.uint8)
-    pts = np.array([[262, 72], [338, 72], [338, 148], [262, 148]], dtype=np.float32)
-    M = cv2.getRotationMatrix2D((300, 110), 25.0, 1.0)
-    pts_rot = cv2.transform(pts[None, :, :], M)[0].astype(np.int32)
-    cv2.fillPoly(img_rot, [pts_rot], (0, 255, 0))
-    cubes_rot = pipeline.detect_cubes(img_rot)
-    assert len(cubes_rot) == 1
-    assert 315 <= cubes_rot[0].gripper_roll_tick <= 685
-    assert abs(cubes_rot[0].gripper_roll_tick - 500) >= 60
+    aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+    test_points = [(55.0, 175.0), (80.0, 230.0), (175.0, 245.0), (295.0, 175.0)]
 
-    # 3. Near unrotated square off-midline (u=380, v=110 -> th != 0, r < 195mm) compensates arm heading
-    img_side = np.zeros((pipeline.rect_h, pipeline.rect_w, 3), dtype=np.uint8)
-    cv2.rectangle(img_side, (342, 72), (418, 148), (0, 255, 0), -1)
-    cubes_side = pipeline.detect_cubes(img_side)
-    assert len(cubes_side) == 1
-    assert cubes_side[0].r_mm < 195.0
-    assert cubes_side[0].gripper_roll_tick > 530  # +th requires CW (>500) roll from overhead view
+    for true_x, true_y in test_points:
+        img = np.full((480, 640, 3), 235, dtype=np.uint8)
+        for mid, (mx, my) in pipeline.marker_world_corners.items():
+            m_img = cv2.cvtColor(cv2.aruco.generateImageMarker(aruco_dict, mid, 100), cv2.COLOR_GRAY2BGR)
+            dst = np.array([
+                proj(mx - 25.0, my + 25.0, 0.0),
+                proj(mx + 25.0, my + 25.0, 0.0),
+                proj(mx + 25.0, my - 25.0, 0.0),
+                proj(mx - 25.0, my - 25.0, 0.0),
+            ], dtype=np.float32)
+            H = cv2.getPerspectiveTransform(np.array([[0, 0], [100, 0], [100, 100], [0, 100]], dtype=np.float32), dst)
+            warped_m = cv2.warpPerspective(m_img, H, (640, 480), borderValue=(235, 235, 235))
+            mask = np.any(warped_m != 235, axis=2)
+            img[mask] = warped_m[mask]
 
-    # 4. Very far rotated square cube (u=300, v=350 -> y=100 -> r=274.75mm >= 270mm) stays at 500 (no roll)
-    img_far = np.zeros((pipeline.rect_h, pipeline.rect_w, 3), dtype=np.uint8)
-    pts_far = np.array([[262, 312], [338, 312], [338, 388], [262, 388]], dtype=np.float32)
-    M_far = cv2.getRotationMatrix2D((300, 350), 25.0, 1.0)
-    pts_far_rot = cv2.transform(pts_far[None, :, :], M_far)[0].astype(np.int32)
-    cv2.fillPoly(img_far, [pts_far_rot], (0, 255, 0))
-    cubes_far = pipeline.detect_cubes(img_far)
-    assert len(cubes_far) == 1
-    assert cubes_far[0].r_mm >= 270.0
-    assert cubes_far[0].gripper_roll_tick == 500
+        s, h = 37.5 / 2.0, 45.0
+        verts = [proj(true_x + dx, true_y + dy, z) for dx in (-s, s) for dy in (-s, s) for z in (0.0, h)]
+        cv2.fillConvexPoly(img, cv2.convexHull(np.array(verts, dtype=np.int32)), (0, 180, 0))
+
+        aruco_res = pipeline.detect_aruco_markers(img)
+        ext = pipeline.compute_camera_extrinsics(img, precomputed_aruco=aruco_res)
+        assert ext["success"] is True
+        _, _, cubes = pipeline.process_frame(img, draw_grid=False, precomputed_aruco=aruco_res, annotate=False)
+        assert len(cubes) == 1, f"Cube at ({true_x}, {true_y}) was not detected"
+        c = cubes[0]
+        assert abs(c.world_x - true_x) < 2.0, f"X error too large at {(true_x, true_y)}: got {c.world_x}"
+        assert abs(c.world_y - true_y) < 2.0, f"Y error too large at {(true_x, true_y)}: got {c.world_y}"
+        assert c.gripper_roll_tick == 500
 
 
 def test_pick_retry_limit_and_proximity_guard():
@@ -410,6 +428,7 @@ if __name__ == "__main__":
         test_color_segmentation_and_cube_detection()
         test_nearest_first_queue_sorting()
         test_phase1_phase2_ik_bridge()
-        test_rectangular_block_wrist_roll()
+        test_wrist_roll_locked_level_always()
+        test_near_aruco_padded_warp_3d_cube_accuracy()
         test_multiframe_consensus_error_correction()
-        print("All 8 vision pipeline tests passed successfully!")
+        print("All vision pipeline tests passed successfully!")

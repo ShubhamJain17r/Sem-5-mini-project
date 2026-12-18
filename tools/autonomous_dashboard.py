@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """
-xArm 1S Autonomous System Web Dashboard (Raspberry Pi 5 Standalone Edition).
+xArm 1S Autonomous System Web Dashboard (Raspberry Pi 5 Continuous Auto-Watch Edition).
 
-Lightweight browser interface for the autonomous sorting pipeline:
-  - Background Hardware Watchdog (Camera & xArm serial/HID probing, permissions check)
-  - Hand-Held / Overhead Camera Assist HUD (single-pass ArUco lock, height & tilt guidance)
-  - "Snap & Lock" stationary multi-frame consensus in RAM (no SD card writes)
-  - Golden Zone Perception & Dynamic Wrist Roll orientation analysis
-  - Nearest-First pick-and-place sequencing with non-overlapping container slots
-  - On-demand MJPEG streaming & JPEG frame caching for low RPi 5 CPU/RAM usage
+Hands-free browser interface & continuous auto-sorting loop for a fixed overhead stand:
+  - Background Hardware Watchdog (Camera & xArm USB probing, hot-unplug detection)
+  - Continuous Auto-Watch + 5-Second Stability Countdown (detect -> wait 5s -> median consensus -> sort)
+  - Hand/scene motion & object-change reset guard on the 5s countdown
+  - Zero Wrist Roll (Motor 2 locked at 500) + Upright Base-Yaw Face-First Picking
+  - Non-overlapping 56mm 2x2 container slots with cycling wrap-around
+  - Interruptible E-Stop, backend log clearing, and strict hardware disconnection gating
 
 Usage:
   python3 tools/autonomous_dashboard.py [--port 8080] [--camera 0] [--fps 10] [--dry-run]
@@ -50,6 +50,10 @@ from vision.align_camera import CameraAligner
 from vision.arena_vision_pipeline import ArenaVisionPipeline, DetectedCube
 
 
+class _ExecutionAborted(Exception):
+    """Raised internally when E-Stop or hardware disconnection aborts an active trajectory."""
+
+
 def build_multiframe_consensus_queue(
     per_frame_cubes: List[List[DetectedCube]],
     params: KinematicParameters,
@@ -57,7 +61,7 @@ def build_multiframe_consensus_queue(
 ) -> List[Dict[str, Any]]:
     """
     Aggregates cube detections across multiple captured frames using spatial clustering
-    and median coordinate estimation to reject handheld shake and outlier detections.
+    and median coordinate estimation to reject jitter and outlier detections.
     """
     num_frames = len(per_frame_cubes)
     if num_frames == 0:
@@ -105,8 +109,6 @@ def build_multiframe_consensus_queue(
         med_z = float(np.median(zs))
         std_mm = float(math.sqrt(float(np.var(xs)) + float(np.var(ys))))
 
-        rolls = [int(item.gripper_roll_tick) for item in items]
-        roll_tick = int(round(float(np.median(rolls))))
         avg_aspect = float(sum(float(getattr(item, "aspect_ratio", 1.0)) for item in items) / len(items))
 
         r, th_arm, z_rel = world_to_arm_polar(med_x, med_y, med_z, arm_id="xarm_1", params=params)
@@ -118,7 +120,7 @@ def build_multiframe_consensus_queue(
             "z_rel": float(z_rel),
             "reach_r": float(r),
             "theta_arm": float(th_arm),
-            "roll_tick": roll_tick,
+            "roll_tick": 500,  # Zero wrist gymnastics: Motor 2 locked level
             "aspect_ratio": avg_aspect,
             "observations": len(items),
             "total_frames": num_frames,
@@ -131,26 +133,29 @@ def build_multiframe_consensus_queue(
 
 
 class LogManager:
-    """Thread-safe circular log buffer for live console streaming."""
+    """Thread-safe circular log buffer with monotonic IDs for incremental UI rendering."""
 
     def __init__(self, max_entries: int = 120):
         self.max_entries = max_entries
-        self.entries: List[Dict[str, str]] = []
+        self.entries: List[Dict[str, Any]] = []
+        self._next_id: int = 1
         self.lock = threading.Lock()
 
     def log(self, level: str, msg: str):
-        entry = {
-            "time": time.strftime("%H:%M:%S"),
-            "level": level.upper(),
-            "msg": msg,
-        }
         with self.lock:
+            entry = {
+                "id": self._next_id,
+                "time": time.strftime("%H:%M:%S"),
+                "level": level.upper(),
+                "msg": msg,
+            }
+            self._next_id += 1
             self.entries.append(entry)
             if len(self.entries) > self.max_entries:
                 self.entries.pop(0)
         print(f"[{entry['time']}] [{entry['level']}] {msg}")
 
-    def get_logs(self) -> List[Dict[str, str]]:
+    def get_logs(self) -> List[Dict[str, Any]]:
         with self.lock:
             return list(self.entries)
 
@@ -225,8 +230,8 @@ def get_available_cameras() -> List[Dict[str, Any]]:
 
 class AutonomousSystemManager:
     """
-    Lightweight RPi 5 controller managing camera capture, single-pass ArUco perception,
-    non-overlapping placement slots, and xArm hardware execution.
+    Lightweight RPi 5 controller running continuous auto-watch + 5s debounce sorting,
+    zero wrist roll face-first picking, non-overlapping placement slots, and strict hardware gating.
     """
 
     def __init__(
@@ -235,6 +240,7 @@ class AutonomousSystemManager:
         port: str = "auto",
         dry_run: bool = False,
         fps: float = 10.0,
+        debounce_sec: float = 5.0,
         start_threads: bool = True,
     ):
         self.camera_idx = camera_idx
@@ -242,6 +248,7 @@ class AutonomousSystemManager:
         self.dry_run = dry_run
         self.target_fps = max(1.0, min(30.0, float(fps)))
         self.frame_interval_sec = 1.0 / self.target_fps
+        self.debounce_sec = float(debounce_sec)
         self.logger = LogManager()
 
         # Hardware handles
@@ -254,35 +261,26 @@ class AutonomousSystemManager:
 
         # Hardware & Connection State
         self.camera_connected = False
-        self.camera_perm_ok = True
+        self.camera_perm_ok = False
         self.available_cameras_cache: List[Dict[str, Any]] = []
         self.xarm_connected = False
         self.xarm_port: Optional[str] = None
         self.xarm_type: Optional[str] = None
         self.xarm_perm_ok = False
 
-        # Frame & Multi-Snapshot Consensus State (RAM-only, no SD card writes)
+        # Frame & HUD Cache (RAM-only, no SD card writes)
         self.latest_frame: Optional[np.ndarray] = None
         self.latest_hud_frame: Optional[np.ndarray] = None
-        self.latest_warped: Optional[np.ndarray] = None
         self._hud_seq: int = 0
-        self._warped_seq: int = 0
         self._cached_hud_seq: int = -1
         self._cached_hud_jpg: Optional[bytes] = None
-        self._cached_warped_seq: int = -1
-        self._cached_warped_jpg: Optional[bytes] = None
-
-        self.is_locked = False
-        self.captured_frames: List[Dict[str, Any]] = []
-        self.target_capture_count: int = 4
         self.alignment_quality_pct: int = 0
         self.align_prompts: List[str] = []
         self.frame_lock = threading.Lock()
 
-        # Active MJPEG viewer counters (for on-demand rendering)
+        # Active MJPEG viewer counter (Camera Align HUD only)
         self._viewer_lock = threading.Lock()
         self._active_camera_viewers: int = 0
-        self._active_warped_viewers: int = 0
 
         # Dynamic cube size & claw open/clamp ticks from config/xarm_hardware.yaml
         self.open_claw_tick = int((self.params.min_safe_ticks or {}).get(1, 250))
@@ -296,6 +294,21 @@ class AutonomousSystemManager:
         self.camera_height_mm: Optional[float] = None
         self.depression_angle_deg: Optional[float] = None
         self.distance_to_center_mm: Optional[float] = None
+        self._has_valid_homography: bool = False
+
+        # Continuous Auto-Watch & 5s Debounce State
+        self.auto_sort_enabled: bool = True
+        self.is_estopped: bool = False
+        self._abort_event = threading.Event()
+        self.auto_state: str = "NO_CAMERA"
+        self.countdown_deadline: Optional[float] = None
+        self.countdown_reason: str = ""
+        self._tracked_positions: List[Tuple[str, float, float]] = []
+        self._consensus_buffer: List[List[DetectedCube]] = []
+        self._prev_arena_gray: Optional[np.ndarray] = None
+        self.skipped_positions: List[Tuple[str, float, float]] = []
+        self.batch_total: int = 0
+        self.batch_completed: int = 0
 
         # Perception & Scheduling
         self.detected_cubes: List[DetectedCube] = []
@@ -316,24 +329,34 @@ class AutonomousSystemManager:
             self.watchdog_thread.start()
             self.video_thread.start()
 
-        self.logger.log("STAGE", f"RPi 5 Standalone Dashboard Manager Initialized (target {self.target_fps:.0f} FPS).")
+        self.logger.log("STAGE", f"RPi 5 Auto-Watch Dashboard Initialized (armed, {self.debounce_sec:.0f}s stability delay).")
 
-    def register_viewer(self, stream_kind: str, delta: int) -> None:
-        with self._viewer_lock:
-            if stream_kind == "camera":
-                self._active_camera_viewers = max(0, self._active_camera_viewers + delta)
-            elif stream_kind == "warped":
-                self._active_warped_viewers = max(0, self._active_warped_viewers + delta)
+    @property
+    def can_use_camera(self) -> bool:
+        return bool(getattr(self, "camera_connected", False))
 
-    def has_active_viewers(self) -> Tuple[bool, bool]:
+    @property
+    def can_move_arm(self) -> bool:
+        if getattr(self, "dry_run", False):
+            return True
+        drv = getattr(self, "driver", None)
+        if drv is not None and getattr(drv, "is_connected", False):
+            return True
+        return bool(getattr(self, "xarm_connected", False) and getattr(self, "xarm_perm_ok", False))
+
+    def register_viewer(self, delta: int) -> None:
         with self._viewer_lock:
-            return (self._active_camera_viewers > 0, self._active_warped_viewers > 0)
+            self._active_camera_viewers = max(0, self._active_camera_viewers + delta)
+
+    def has_active_camera_viewer(self) -> bool:
+        with self._viewer_lock:
+            return self._active_camera_viewers > 0
 
     # -------------------------------------------------------------------------
     # Background Hardware Watchdog Loop
     # -------------------------------------------------------------------------
     def _background_watchdog_loop(self):
-        """Continuously checks device nodes, cameras, and permissions every 3 seconds."""
+        """Continuously checks device nodes, cameras, and permissions every 2.5 seconds."""
         while self.running:
             try:
                 self.available_cameras_cache = get_available_cameras()
@@ -342,6 +365,13 @@ class AutonomousSystemManager:
                     self.camera_perm_ok = os.access(dev_path, os.R_OK | os.W_OK)
                 else:
                     self.camera_perm_ok = False
+                    self.camera_connected = False
+                    if self.cap is not None:
+                        try:
+                            self.cap.release()
+                        except Exception:
+                            pass
+                        self.cap = None
 
                 devices = find_all_xarm_devices()
                 if devices:
@@ -350,6 +380,12 @@ class AutonomousSystemManager:
                     self.xarm_connected = True
                     self.xarm_perm_ok = os.access(self.xarm_port, os.R_OK | os.W_OK)
                 else:
+                    if self.driver is not None:
+                        try:
+                            self.driver.disconnect()
+                        except Exception:
+                            pass
+                        self.driver = None
                     self.xarm_port = None
                     self.xarm_type = None
                     self.xarm_connected = False
@@ -357,92 +393,267 @@ class AutonomousSystemManager:
             except Exception as e:
                 self.logger.log("WARN", f"Watchdog error: {e}")
 
-            time.sleep(3.0)
+            time.sleep(2.5)
 
     # -------------------------------------------------------------------------
-    # Background Video & Single-Pass Optical Guidance Loop
+    # Continuous Auto-Watch & 5-Second Debounce Loop
     # -------------------------------------------------------------------------
+    def _render_hud_frame(
+        self,
+        frame: np.ndarray,
+        corners: Any,
+        ids: Any,
+        cubes: Optional[List[DetectedCube]] = None,
+        now: Optional[float] = None,
+    ) -> None:
+        now = time.time() if now is None else now
+        align_centers = self.aligner.centers_from_aruco(corners, ids)
+        align_metrics = self.aligner.compute_metrics(frame.shape, align_centers)
+        hud_img = self.aligner.render_hud(frame, align_metrics, align_centers)
+
+        if align_metrics.get("detected"):
+            self.align_prompts = list(align_metrics.get("prompts", []))
+            if align_metrics.get("is_aligned"):
+                self.alignment_quality_pct = 98
+            elif align_metrics.get("is_close"):
+                self.alignment_quality_pct = 93
+            else:
+                d_err = math.hypot(align_metrics.get("delta_x_mm", 0.0), align_metrics.get("delta_y_mm", 0.0))
+                self.alignment_quality_pct = max(65, min(91, int(round(92 - d_err * 0.4))))
+        else:
+            missing = align_metrics.get("missing_markers", [0, 1, 2, 3])
+            missing_str = ", ".join(f"M{m}" for m in missing)
+            self.align_prompts = [f"MISSING ARUCO: {missing_str}"] if missing else []
+            self.alignment_quality_pct = len(align_centers) * 18
+
+        # Draw subtle live status pill on the Camera Align HUD
+        h, w = hud_img.shape[:2]
+        if self.auto_state == "COUNTDOWN" and self.countdown_deadline is not None:
+            rem = max(0.0, self.countdown_deadline - now)
+            banner_txt = f"DETECTED {len(cubes or [])} OBJ | AUTO-PICK IN {rem:.1f}s"
+            banner_col = (245, 158, 11)
+        elif self.auto_state == "SORTING":
+            banner_txt = f"AUTO-SORTING ({min(self.batch_completed + 1, max(1, self.batch_total))}/{max(1, self.batch_total)}) - {self.trajectory_step.upper()}"
+            banner_col = (59, 130, 246)
+        elif self.auto_state == "WAITING_FOR_XARM":
+            banner_txt = f"DETECTED {len(cubes or [])} OBJ | WAITING FOR XARM CONNECTION"
+            banner_col = (239, 68, 68)
+        elif self.auto_state == "ESTOP":
+            banner_txt = "EMERGENCY STOPPED"
+            banner_col = (239, 68, 68)
+        elif self.auto_state == "PAUSED":
+            banner_txt = "AUTO-SORT PAUSED"
+            banner_col = (100, 116, 139)
+        else:
+            banner_txt = "IDLE - WATCHING ARENA"
+            banner_col = (16, 185, 129)
+
+        cv2.rectangle(hud_img, (10, h - 38), (w - 10, h - 8), (15, 23, 42), -1)
+        cv2.rectangle(hud_img, (10, h - 38), (w - 10, h - 8), (banner_col[2], banner_col[1], banner_col[0]), 1)
+        cv2.putText(
+            hud_img, banner_txt, (20, h - 18),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.55, (banner_col[2], banner_col[1], banner_col[0]), 2, cv2.LINE_AA
+        )
+
+        with self.frame_lock:
+            self.latest_hud_frame = hud_img
+            self._hud_seq += 1
+
+    def process_auto_watch_frame(
+        self,
+        frame: np.ndarray,
+        now: Optional[float] = None,
+        render_hud: bool = False,
+    ) -> None:
+        """
+        Processes one camera frame through the continuous auto-watch + 5s debounce state machine.
+        Exposed cleanly for deterministic unit testing without camera hardware.
+        """
+        now = time.time() if now is None else float(now)
+        with self.frame_lock:
+            self.latest_frame = frame
+
+        if self.is_executing:
+            self.auto_state = "SORTING"
+            if render_hud:
+                aruco_res = self.pipeline.detect_aruco_markers(frame)
+                self._render_hud_frame(frame, aruco_res[0], aruco_res[1], self.detected_cubes, now=now)
+            return
+
+        # Single-pass ArUco detection shared across marker check, extrinsics, warp, and HUD
+        aruco_res = self.pipeline.detect_aruco_markers(frame)
+        corners, ids = aruco_res
+        marker_status = self.pipeline.verify_aruco_markers(frame, precomputed_aruco=aruco_res)
+        self.aruco_reports = marker_status.get("reports", {})
+        all_4 = bool(marker_status.get("all_detected", False))
+        self.all_markers_locked = all_4
+
+        # Fixed-stand homography resilience: update when 4/4 visible, reuse cached H if briefly occluded
+        if all_4:
+            self.pipeline.lock_homography(False)
+            extrinsics = self.pipeline.compute_camera_extrinsics(frame, precomputed_aruco=aruco_res)
+            if extrinsics.get("success"):
+                self.camera_height_mm = float(extrinsics.get("height_mm", 0.0))
+                self.depression_angle_deg = float(extrinsics.get("depression_angle_deg", 0.0))
+                self.distance_to_center_mm = float(extrinsics.get("distance_to_arena_center_mm", 0.0))
+        elif self._has_valid_homography and self.pipeline.H_matrix is not None:
+            self.pipeline.lock_homography(True)
+
+        warped, _, raw_cubes = self.pipeline.process_frame(
+            frame, draw_grid=False, precomputed_aruco=aruco_res, annotate=False
+        )
+        if all_4 and self.pipeline.H_matrix is not None:
+            self._has_valid_homography = True
+
+        # Detect hand / active motion inside the arena so countdown resets while placing objects
+        motion_detected = False
+        if warped is not None:
+            small_gray = cv2.GaussianBlur(
+                cv2.resize(cv2.cvtColor(warped, cv2.COLOR_BGR2GRAY), (150, 125)), (5, 5), 0
+            )
+            if self._prev_arena_gray is not None:
+                mean_diff = float(np.mean(cv2.absdiff(small_gray, self._prev_arena_gray)))
+                motion_detected = mean_diff > 6.5
+            self._prev_arena_gray = small_gray
+
+        all_pickup = [
+            c for c in raw_cubes
+            if c.color in ("red", "green") and self._is_in_pickup_zone(c)
+        ]
+
+        # Keep skipped positions only while the unpicked cube remains at that spot (<= 15 mm)
+        self.skipped_positions = [
+            (sc, sx, sy) for (sc, sx, sy) in self.skipped_positions
+            if any(c.color == sc and math.hypot(c.world_x - sx, c.world_y - sy) <= 15.0 for c in all_pickup)
+        ]
+        valid_cubes = [
+            c for c in all_pickup
+            if not any(c.color == sc and math.hypot(c.world_x - sx, c.world_y - sy) <= 15.0 for (sc, sx, sy) in self.skipped_positions)
+        ]
+        self.detected_cubes = valid_cubes
+
+        if not valid_cubes:
+            self._tracked_positions = []
+            self._consensus_buffer.clear()
+            self.countdown_deadline = None
+            self.countdown_reason = ""
+            self.target_queue = []
+            if self.is_estopped:
+                self.auto_state = "ESTOP"
+            elif not self.auto_sort_enabled:
+                self.auto_state = "PAUSED"
+            else:
+                self.auto_state = "IDLE"
+        else:
+            # Greedy match against previous frame's cube positions (tolerance 15 mm)
+            unmatched_prev = list(self._tracked_positions)
+            scene_changed = len(valid_cubes) != len(unmatched_prev)
+            if not scene_changed:
+                for c in valid_cubes:
+                    match_idx = None
+                    best_d = 15.0
+                    for idx, (pc, px, py) in enumerate(unmatched_prev):
+                        if pc != c.color:
+                            continue
+                        d = math.hypot(c.world_x - px, c.world_y - py)
+                        if d <= best_d:
+                            best_d = d
+                            match_idx = idx
+                    if match_idx is None:
+                        scene_changed = True
+                        break
+                    unmatched_prev.pop(match_idx)
+
+            self._tracked_positions = [(c.color, float(c.world_x), float(c.world_y)) for c in valid_cubes]
+
+            if scene_changed or motion_detected:
+                self._consensus_buffer = [valid_cubes]
+            else:
+                self._consensus_buffer.append(valid_cubes)
+                if len(self._consensus_buffer) > 25:
+                    self._consensus_buffer.pop(0)
+
+            self.target_queue = build_multiframe_consensus_queue(self._consensus_buffer, self.params)
+
+            if self.is_estopped:
+                self.auto_state = "ESTOP"
+                self.countdown_deadline = None
+            elif not self.auto_sort_enabled:
+                self.auto_state = "PAUSED"
+                self.countdown_deadline = None
+            elif not self.can_move_arm:
+                self.auto_state = "WAITING_FOR_XARM"
+                self.countdown_deadline = None
+            else:
+                if self.countdown_deadline is None or scene_changed or motion_detected:
+                    if self.countdown_deadline is None:
+                        self.logger.log(
+                            "INFO",
+                            f"Detected {len(valid_cubes)} object(s) — starting {self.debounce_sec:.0f}s stability countdown."
+                        )
+                    elif scene_changed:
+                        self.logger.log(
+                            "INFO",
+                            f"Object change detected ({len(valid_cubes)} object(s)) — reset countdown to {self.debounce_sec:.0f}s."
+                        )
+                    self.countdown_deadline = now + self.debounce_sec
+                    self.countdown_reason = "motion" if motion_detected else "new_object"
+                    self.auto_state = "COUNTDOWN"
+                elif now >= self.countdown_deadline and self.target_queue:
+                    batch_targets = list(self.target_queue)
+                    self.countdown_deadline = None
+                    self._consensus_buffer.clear()
+                    self._tracked_positions = []
+                    self.start_auto_batch(batch_targets)
+                else:
+                    self.auto_state = "COUNTDOWN"
+
+        if render_hud:
+            self._render_hud_frame(frame, corners, ids, valid_cubes, now=now)
+
     def _background_video_loop(self):
-        """
-        Grabs frames on demand, runs a SINGLE ArUco detection pass per frame,
-        and pauses completely while frames are locked or no browser is watching.
-        """
+        """Continuously watches the arena from the fixed stand and renders HUD when viewed."""
         while self.running:
-            if self.is_locked:
-                time.sleep(0.25)
-                continue
-
             if self.cap is None or not self.cap.isOpened():
                 self._open_camera()
-                time.sleep(0.35)
-                continue
+                if self.cap is None or not self.cap.isOpened():
+                    self.camera_connected = False
+                    if not self.is_executing:
+                        self.auto_state = "NO_CAMERA"
+                        self.target_queue = []
+                        self.countdown_deadline = None
+                    with self.frame_lock:
+                        self.latest_hud_frame = None
+                        self._hud_seq += 1
+                    time.sleep(0.5)
+                    continue
 
             ret, frame = self.cap.read()
             if not ret or frame is None:
                 self.camera_connected = False
-                time.sleep(0.15)
+                if not self.is_executing:
+                    self.auto_state = "NO_CAMERA"
+                    self.target_queue = []
+                    self.countdown_deadline = None
+                with self.frame_lock:
+                    self.latest_hud_frame = None
+                    self._hud_seq += 1
+                time.sleep(0.25)
                 continue
 
             self.camera_connected = True
-            with self.frame_lock:
-                self.latest_frame = frame
-
-            cam_viewing, warped_viewing = self.has_active_viewers()
-            if not cam_viewing and not warped_viewing:
-                # No browser stream open: keep latest_frame fresh for Spacebar/Scan, skip heavy HUD/warp
-                time.sleep(0.20)
-                continue
-
+            cam_viewing = self.has_active_camera_viewer()
             try:
-                # Single-pass ArUco detection shared across aligner, extrinsics, verify, and warp
-                aruco_res = self.pipeline.detect_aruco_markers(frame)
-                corners, ids = aruco_res
-
-                if cam_viewing:
-                    align_centers = self.aligner.centers_from_aruco(corners, ids)
-                    align_metrics = self.aligner.compute_metrics(frame.shape, align_centers)
-                    hud_img = self.aligner.render_hud(frame, align_metrics, align_centers)
-
-                    marker_status = self.pipeline.verify_aruco_markers(frame, precomputed_aruco=aruco_res)
-                    self.aruco_reports = marker_status.get("reports", {})
-                    self.all_markers_locked = bool(align_metrics.get("detected", False)) or marker_status.get("all_detected", False)
-                    if align_metrics.get("detected"):
-                        self.align_prompts = list(align_metrics.get("prompts", []))
-                        if align_metrics.get("is_aligned"):
-                            self.alignment_quality_pct = 98
-                        elif align_metrics.get("is_close"):
-                            self.alignment_quality_pct = 93
-                        else:
-                            d_err = math.hypot(align_metrics.get("delta_x_mm", 0.0), align_metrics.get("delta_y_mm", 0.0))
-                            self.alignment_quality_pct = max(65, min(91, int(round(92 - d_err * 0.4))))
-
-                        extrinsics = self.pipeline.compute_camera_extrinsics(frame, precomputed_aruco=aruco_res)
-                        if extrinsics.get("success"):
-                            self.camera_height_mm = float(extrinsics.get("height_mm", 0.0))
-                            self.depression_angle_deg = float(extrinsics.get("depression_angle_deg", 0.0))
-                            self.distance_to_center_mm = float(extrinsics.get("distance_to_arena_center_mm", 0.0))
-                    else:
-                        missing = align_metrics.get("missing_markers", [0, 1, 2, 3])
-                        missing_str = ", ".join(f"M{m}" for m in missing)
-                        self.align_prompts = [f"MISSING ARUCO: {missing_str}"] if missing else []
-                        self.alignment_quality_pct = len(align_centers) * 18
-
-                    with self.frame_lock:
-                        self.latest_hud_frame = hud_img
-                        self._hud_seq += 1
-
-                if warped_viewing:
-                    _, annotated_warped, _ = self.pipeline.process_frame(
-                        frame, draw_grid=True, precomputed_aruco=aruco_res
-                    )
-                    if annotated_warped is not None:
-                        with self.frame_lock:
-                            self.latest_warped = annotated_warped
-                            self._warped_seq += 1
+                self.process_auto_watch_frame(frame, render_hud=cam_viewing)
             except Exception as e:
-                self.logger.log("WARN", f"HUD/vision loop error: {e}")
+                self.logger.log("WARN", f"Auto-watch loop error: {e}")
 
-            time.sleep(self.frame_interval_sec)
+            if cam_viewing:
+                time.sleep(self.frame_interval_sec)
+            elif self.auto_state == "COUNTDOWN":
+                time.sleep(0.20)
+            else:
+                time.sleep(0.40)
 
     def _open_camera(self):
         """Attempts opening the selected V4L2 camera device with 1-frame buffer."""
@@ -491,13 +702,14 @@ class AutonomousSystemManager:
                     pass
                 self.cap = None
             self.camera_idx = new_idx
-            self.is_locked = False
             self.latest_frame = None
             self.latest_hud_frame = None
-            self.latest_warped = None
             self._hud_seq += 1
-            self._warped_seq += 1
             self.camera_connected = False
+            self._prev_arena_gray = None
+            self._consensus_buffer.clear()
+            self._tracked_positions = []
+            self.countdown_deadline = None
 
         self._open_camera()
         self.logger.log("INFO", f"Camera switched to index {new_idx} (/dev/video{new_idx})")
@@ -528,170 +740,20 @@ class AutonomousSystemManager:
             pass
         return clamp_tick, center_z
 
-    def snap_and_lock(self) -> bool:
-        """Captures a frame into the in-RAM consensus buffer (no SD card writes)."""
-        with self.frame_lock:
-            if self.latest_frame is None:
-                self.logger.log("WARN", "No camera frame available to capture.")
-                return False
-            frame = self.latest_frame.copy()
-
-        aruco_res = self.pipeline.detect_aruco_markers(frame)
-        marker_status = self.pipeline.verify_aruco_markers(frame, precomputed_aruco=aruco_res)
-        all_ok = bool(marker_status.get("all_detected", False))
-        if all_ok:
-            self.pipeline.compute_camera_extrinsics(frame, precomputed_aruco=aruco_res)
-        _, ann_cap, cubes = self.pipeline.process_frame(frame, draw_grid=True, precomputed_aruco=aruco_res)
-
-        with self.frame_lock:
-            if len(self.captured_frames) >= self.target_capture_count:
-                self.captured_frames.pop(0)
-            self.captured_frames.append({
-                "cubes": cubes,
-                "all_markers": all_ok,
-                "timestamp": time.time(),
-            })
-            cap_idx = len(self.captured_frames)
-            if ann_cap is not None:
-                overlay = ann_cap.copy()
-                if cap_idx >= self.target_capture_count:
-                    self.is_locked = True
-                    cv2.rectangle(overlay, (0, 0), (overlay.shape[1], 40), (16, 185, 129), -1)
-                    cv2.putText(
-                        overlay,
-                        f"LOCKED ({cap_idx}/{self.target_capture_count}f) - READY",
-                        (20, 26),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2, cv2.LINE_AA
-                    )
-                self.latest_warped = overlay
-                self._warped_seq += 1
-            elif cap_idx >= self.target_capture_count:
-                self.is_locked = True
-
-        self.logger.log(
-            "STAGE",
-            f"Captured frame {cap_idx}/{self.target_capture_count} in RAM "
-            f"(Markers: {'4/4' if all_ok else 'Partial'}, Raw cubes: {len(cubes)})."
-        )
-        self.compute_optimal_consensus()
-        if self.is_locked:
-            self.logger.log("SUCCESS", "All 4 frames captured & locked — live vision paused to save CPU.")
-        return True
-
-    def lock_captures(self) -> bool:
-        """Locks current captured consensus (e.g. after 1-3 frames) and pauses live camera processing."""
-        with self.frame_lock:
-            if not self.captured_frames:
-                self.logger.log("WARN", "Capture at least 1 frame (Spacebar) before locking.")
-                return False
-            self.is_locked = True
-        self.compute_optimal_consensus()
-        self.logger.log("SUCCESS", f"Locked {len(self.captured_frames)} captured frame(s) — ready to sort!")
-        return True
-
     @staticmethod
     def _is_in_pickup_zone(c: DetectedCube) -> bool:
         """Validates cube is inside the physical arena and reachable by xArm 1S."""
         return (
-            25.0 <= c.world_x <= 325.0
-            and 25.0 <= c.world_y <= 275.0
+            18.0 <= c.world_x <= 332.0
+            and 18.0 <= c.world_y <= 282.0
             and 110.0 <= c.r_mm <= 325.0
         )
 
-    def compute_optimal_consensus(self):
-        """Aggregates all captured frames using spatial clustering and median error correction."""
-        with self.frame_lock:
-            entries = list(self.captured_frames)
-
-        if not entries:
-            self.scan_arena_targets()
-            return
-
-        valid_entries = [e for e in entries if e["all_markers"]] or entries
-        per_frame_cubes = []
-        for entry in valid_entries:
-            valid_cubes = [
-                c for c in entry["cubes"]
-                if c.color in ("red", "green") and self._is_in_pickup_zone(c)
-            ]
-            per_frame_cubes.append(valid_cubes)
-
-        queue = build_multiframe_consensus_queue(per_frame_cubes, self.params)
-        self.target_queue = queue
-
-        if queue:
-            self.logger.log(
-                "SUCCESS",
-                f"Consensus computed from {len(valid_entries)}/{len(entries)} frame(s): {len(queue)} cube(s) locked."
-            )
-            for idx, t in enumerate(queue):
-                self.logger.log(
-                    "INFO",
-                    f"  Target #{idx+1}: {t['color'].upper()} @ "
-                    f"(X={t['world_x']:.1f}, Y={t['world_y']:.1f}, Z={t['world_z']:.1f}) -> "
-                    f"r={t['reach_r']:.1f}mm ({t['observations']}/{len(valid_entries)} frames, σ={t['std_mm']:.1f}mm)"
-                )
-        else:
-            self.logger.log("WARN", f"No Red/Green cubes detected across {len(entries)} captured frame(s).")
-
-    def unlock_camera(self):
-        """Clears captured multi-frame buffer and resumes live camera feed (slots persist until Reset Slots)."""
-        with self.frame_lock:
-            self.is_locked = False
-            self.captured_frames.clear()
-            self.target_queue = []
-            self.detected_cubes = []
-        self.logger.log("INFO", "Captures cleared; resumed live camera feed.")
-
     def reset_slots(self):
-        """Resets occupied red/green container placement slots back to 0/4."""
+        """Resets occupied red/green container placement slots and skipped-cube memory."""
         self.slot_manager.reset()
+        self.skipped_positions.clear()
         self.logger.log("INFO", "Container placement slots reset to 0/4 for Red and Green.")
-
-    def scan_arena_targets(self):
-        """Runs perception on current live frame and builds Nearest-First queue."""
-        with self.frame_lock:
-            frame = self.latest_frame.copy() if self.latest_frame is not None else None
-
-        if frame is None:
-            self.logger.log("WARN", "Cannot scan: No frame available.")
-            return
-
-        aruco_res = self.pipeline.detect_aruco_markers(frame)
-        self.pipeline.compute_camera_extrinsics(frame, precomputed_aruco=aruco_res)
-        _, annotated, cubes = self.pipeline.process_frame(frame, draw_grid=True, precomputed_aruco=aruco_res)
-        self.detected_cubes = cubes
-        if annotated is not None:
-            with self.frame_lock:
-                self.latest_warped = annotated
-                self._warped_seq += 1
-
-        queue = []
-        for c in cubes:
-            if c.color not in ("red", "green") or not self._is_in_pickup_zone(c):
-                continue
-            r, th_arm, z_rel = world_to_arm_polar(c.world_x, c.world_y, c.world_z, arm_id="xarm_1", params=self.params)
-            queue.append({
-                "color": c.color,
-                "world_x": float(c.world_x),
-                "world_y": float(c.world_y),
-                "world_z": float(c.world_z),
-                "z_rel": float(z_rel),
-                "reach_r": float(r),
-                "theta_arm": float(th_arm),
-                "roll_tick": int(c.gripper_roll_tick),
-                "aspect_ratio": float(getattr(c, "aspect_ratio", 1.0)),
-                "dest_container": "red" if c.color == "red" else "green",
-            })
-
-        queue.sort(key=lambda item: item["reach_r"])
-        self.target_queue = queue
-        self.last_pick_error = None
-
-        self.logger.log("SUCCESS", f"Scanned arena: {len(queue)} valid targets in Golden Zone.")
-        for idx, t in enumerate(queue):
-            roll_note = " (90° Roll)" if t["roll_tick"] == 130 else ""
-            self.logger.log("INFO", f"  Target #{idx+1}: {t['color'].upper()} @ (X={t['world_x']:.1f}, Y={t['world_y']:.1f}) -> r={t['reach_r']:.1f}mm{roll_note}")
 
     def connect_driver(self) -> bool:
         """Connects to physical xArm if not already connected."""
@@ -704,6 +766,9 @@ class AutonomousSystemManager:
         target_port = self.requested_port
         if target_port == "auto" and devices:
             target_port = devices[0][0]
+        if not target_port or target_port == "auto" or not os.path.exists(target_port):
+            self.xarm_connected = False
+            return False
 
         try:
             hw_data = {}
@@ -749,44 +814,121 @@ class AutonomousSystemManager:
                     nearest_dist = d
         return (nearest_dist is not None), nearest_dist
 
-    def execute_pick_target(self, target: Dict[str, Any]):
-        """Executes the 7-phase top-down plunge trajectory with non-overlapping placement slots."""
-        self.active_target = target
+    def start_auto_batch(self, targets: List[Dict[str, Any]]) -> bool:
+        """Starts background execution of stabilized consensus targets."""
+        if self.is_executing or not self.can_move_arm or self.is_estopped or not targets:
+            return False
         self.is_executing = True
+        self.auto_state = "SORTING"
+        self.batch_total = len(targets)
+        self.batch_completed = 0
+        self._abort_event.clear()
+        threading.Thread(target=self._run_auto_batch, args=(targets,), daemon=True).start()
+        return True
+
+    def _run_auto_batch(self, targets: List[Dict[str, Any]]) -> None:
+        try:
+            if not self.connect_driver():
+                self.logger.log("ERROR", "Cannot sort: xArm connection failed.")
+                return
+            for idx, target in enumerate(targets):
+                if not self.running or self._abort_event.is_set() or self.is_estopped or not self.can_move_arm:
+                    break
+                self.target_queue = targets[idx:]
+                self.execute_pick_target(target, _managed_batch=True)
+                if self._abort_event.is_set() or self.is_estopped:
+                    break
+                self.batch_completed = idx + 1
+                if self._abort_event.wait(0.3):
+                    break
+        finally:
+            aborted = self.is_estopped or self._abort_event.is_set()
+            if not aborted:
+                self.target_queue = []
+                self.logger.log(
+                    "SUCCESS",
+                    f"Batch complete ({self.batch_completed}/{self.batch_total}) — resuming continuous arena watch."
+                )
+                self._abort_event.wait(0.6)
+                with self.frame_lock:
+                    if self.cap is not None and self.cap.isOpened():
+                        for _ in range(3):
+                            self.cap.read()
+                    self._prev_arena_gray = None
+                if not self.is_estopped:
+                    self.auto_state = "IDLE" if self.auto_sort_enabled else "PAUSED"
+            self.is_executing = False
+            self.active_target = None
+
+    def execute_pick_target(self, target: Dict[str, Any], _managed_batch: bool = False):
+        """
+        Executes upright base-yaw face-first pick & rear-flip placement with zero wrist roll
+        and interruptible E-Stop abort.
+        """
+        if not self.can_move_arm:
+            self.last_pick_error = "xArm is disconnected."
+            self.logger.log("WARN", "Cannot execute pick: xArm is disconnected.")
+            return
+
+        abort_ev = getattr(self, "_abort_event", None)
+        if abort_ev is None:
+            abort_ev = threading.Event()
+            self._abort_event = abort_ev
+
+        if not _managed_batch:
+            self.is_executing = True
+            abort_ev.clear()
+
+        self.active_target = target
         self.last_pick_error = None
 
         color = target["color"]
         r = target["reach_r"]
         pick_r = r + 1.5  # +1.5mm radial backlash/flex trim to prevent 1-2mm pick shortfall
         theta = target["theta_arm"]
-        aspect_ratio = float(target.get("aspect_ratio", 1.0))
-        # Align claw jaws to cube face up to r < 270mm (or elongated blocks) to avoid diagonal corner pinches
-        roll_tick = int(target["roll_tick"]) if (r < 270.0 or aspect_ratio >= 1.25) else 500
+        roll_tick = 500   # Zero wrist gymnastics: always keep Motor 2 level
         dest = target["dest_container"]
 
         self.logger.log("STAGE", f"Executing Sort for {color.upper()} Block at r={r:.1f}mm (pick_r={pick_r:.1f}mm), th={theta:+.1f}°")
 
+        def _check_abort():
+            if abort_ev.is_set() or getattr(self, "is_estopped", False) or not self.is_executing or not self.running:
+                raise _ExecutionAborted()
+
         def dispatch(ticks: Dict[int, int], move_time_ms: int = 600):
-            if not self.is_executing:
-                return
+            _check_abort()
             self.current_joint_ticks = dict(ticks)
             if not self.dry_run and self.driver and self.driver.is_connected:
                 self.driver.set_servo_positions(ticks, duration_ms=move_time_ms)
-            time.sleep((move_time_ms / 1000.0) + 0.08)
+            if abort_ev.wait(timeout=(move_time_ms / 1000.0) + 0.08):
+                raise _ExecutionAborted()
+            _check_abort()
 
         try:
-            # Phase 1: Overhead Hover Standoff
-            self.trajectory_step = "hover"
+            # Phase 1a: Rotate base (M6) while upright so xArm directly faces the object first
             standoff_ik = solve_ik(r=pick_r, theta=theta, z=80.0, roll_tick=roll_tick, params=self.params, compensate_sag=True)
             if not standoff_ik.success:
                 self.last_pick_error = f"Standoff IK failed: {standoff_ik.message}"
                 self.logger.log("ERROR", f"  {self.last_pick_error}")
+                if hasattr(self, "skipped_positions") and "world_x" in target and "world_y" in target:
+                    self.skipped_positions.append((color, float(target["world_x"]), float(target["world_y"])))
                 self.trajectory_step = "idle"
                 return
+
+            target_m6 = standoff_ik.ticks[6]
+            if abs(self.current_joint_ticks.get(6, 500) - target_m6) >= 8:
+                self.trajectory_step = "face"
+                face_ticks = {1: self.open_claw_tick, 2: 500, 3: 500, 4: 500, 5: 500, 6: target_m6}
+                self.logger.log("INFO", f"  Phase 1a: Rotating Base to Face Object (M6 -> {target_m6}, Wrist Roll=500)")
+                dispatch(face_ticks, 420)
+
+            # Phase 1b: Overhead Hover Standoff
+            self.trajectory_step = "hover"
             ticks = dict(standoff_ik.ticks)
             ticks[1] = self.open_claw_tick
-            self.logger.log("INFO", f"  Phase 1: Overhead Standoff (Z=80mm) -> Ticks {ticks}")
-            dispatch(ticks, 750)
+            ticks[2] = 500
+            self.logger.log("INFO", f"  Phase 1b: Overhead Standoff (Z=80mm) -> Ticks {ticks}")
+            dispatch(ticks, 700)
 
             # Phase 2: Pure Vertical Plunge
             base_pick_z = float(target.get("z_rel", float(target.get("world_z", self.cube_center_z_mm)) - 5.0))
@@ -796,15 +938,19 @@ class AutonomousSystemManager:
             if not pick_ik.success:
                 self.last_pick_error = f"Pick IK failed: {pick_ik.message}"
                 self.logger.log("ERROR", f"  {self.last_pick_error}")
+                if hasattr(self, "skipped_positions") and "world_x" in target and "world_y" in target:
+                    self.skipped_positions.append((color, float(target["world_x"]), float(target["world_y"])))
                 self.trajectory_step = "idle"
                 return
             ticks = dict(pick_ik.ticks)
             ticks[1] = self.open_claw_tick
-            self.logger.log("INFO", f"  Phase 2: Vertical Plunge (Z_rel={pick_z:.1f}mm, Roll={roll_tick}) -> Ticks {ticks}")
+            ticks[2] = 500
+            self.logger.log("INFO", f"  Phase 2: Vertical Plunge (Z_rel={pick_z:.1f}mm, Roll=500) -> Ticks {ticks}")
             dispatch(ticks, 700)
 
             if not self.dry_run and self.driver and self.driver.is_connected:
-                time.sleep(0.10)
+                if abort_ev.wait(0.10):
+                    raise _ExecutionAborted()
                 actual_pos = self.driver.get_servo_positions()
                 if actual_pos:
                     min_safe = self.params.min_safe_ticks or {i: 150 for i in range(1, 7)}
@@ -820,12 +966,14 @@ class AutonomousSystemManager:
                     if max_err >= 2:
                         self.logger.log("INFO", f"  Closed-loop trim (max err {max_err} ticks) -> {trim_ticks}")
                         dispatch(trim_ticks, 220)
-                        time.sleep(0.10)
+                        if abort_ev.wait(0.10):
+                            raise _ExecutionAborted()
 
             # Phase 3: Firm Clamping
             self.trajectory_step = "clamp"
             clamp_ticks = dict(self.current_joint_ticks)
             clamp_ticks[1] = self.clamp_claw_tick
+            clamp_ticks[2] = 500
             self.logger.log("INFO", f"  Phase 3: Firm Grip Clamping at {self.clamp_claw_tick} ticks")
             dispatch(clamp_ticks, 600)
 
@@ -842,6 +990,8 @@ class AutonomousSystemManager:
             def _abort_empty_pick(msg: str):
                 self.last_pick_error = msg
                 self.logger.log("ERROR", f"  {msg}")
+                if hasattr(self, "skipped_positions") and "world_x" in target and "world_y" in target:
+                    self.skipped_positions.append((color, float(target["world_x"]), float(target["world_y"])))
                 reopen_ticks = dict(self.current_joint_ticks)
                 reopen_ticks[1] = self.open_claw_tick
                 dispatch(reopen_ticks, 300)
@@ -850,7 +1000,8 @@ class AutonomousSystemManager:
                 self.trajectory_step = "idle"
 
             if not self.dry_run and self.driver and self.driver.is_connected:
-                time.sleep(0.10)
+                if abort_ev.wait(0.10):
+                    raise _ExecutionAborted()
                 m1_actual = _read_m1_position("Grip verify")
                 if m1_actual is not None and m1_actual >= empty_threshold:
                     has_neighbor, neighbor_dist = self._has_nearby_cube(
@@ -873,11 +1024,13 @@ class AutonomousSystemManager:
                     if retry_ik.success:
                         rticks = dict(retry_ik.ticks)
                         rticks[1] = self.open_claw_tick
+                        rticks[2] = 500
                         dispatch(rticks, 500)
                         rclamp = dict(rticks)
                         rclamp[1] = self.clamp_claw_tick
                         dispatch(rclamp, 600)
-                        time.sleep(0.10)
+                        if abort_ev.wait(0.10):
+                            raise _ExecutionAborted()
                         m1_retry = _read_m1_position("Retry grip verify")
                         if m1_retry is not None and m1_retry >= empty_threshold:
                             _abort_empty_pick(f"Could not pick {color.upper()} block after 1 retry (M1={m1_retry} empty).")
@@ -890,15 +1043,19 @@ class AutonomousSystemManager:
             if lift_ik.success:
                 ticks = dict(lift_ik.ticks)
                 ticks[1] = self.clamp_claw_tick
+                ticks[2] = 500
                 self.logger.log("INFO", "  Phase 4: Vertical Lift to Z=90mm")
                 dispatch(ticks, 600)
 
             if not self.dry_run and self.driver and self.driver.is_connected:
-                time.sleep(0.08)
+                if abort_ev.wait(0.08):
+                    raise _ExecutionAborted()
                 m1_lift = _read_m1_position("Post-lift grip verify")
                 if m1_lift is not None and m1_lift >= empty_threshold:
                     _abort_empty_pick(f"Could not pick {color.upper()} block (slipped during lift, M1={m1_lift} empty).")
                     return
+
+            _check_abort()
 
             # Allocate distinct non-overlapping container slot only after grasp is confirmed
             slot_idx, dx_slot, dy_slot = self.slot_manager.allocate_slot(color)
@@ -920,7 +1077,7 @@ class AutonomousSystemManager:
             transit_ticks = {1: self.clamp_claw_tick, 2: 500, 3: 350, 4: 500, 5: 450, 6: drop_ticks[6]}
             self.logger.log(
                 "INFO",
-                f"  Phase 5: Rear Transit -> {dest.upper()} Slot #{slot_idx + 1} "
+                f"  Phase 5: Rear Transit -> {dest.upper()} Slot #{(slot_idx % 4) + 1} "
                 f"(X={slot_world['x']:.1f}, Y={slot_world['y']:.1f}, M6={drop_ticks[6]})"
             )
             dispatch(transit_ticks, 700)
@@ -929,13 +1086,14 @@ class AutonomousSystemManager:
             self.trajectory_step = "drop"
             target_drop = dict(drop_ticks)
             target_drop[1] = self.clamp_claw_tick
+            target_drop[2] = 500
             dispatch(target_drop, 650)
 
             target_drop[1] = self.open_claw_tick
             self.logger.log(
                 "SUCCESS",
-                f"  Phase 6: Released into {dest.upper()} Slot #{slot_idx + 1} "
-                f"({self.slot_manager.get_occupied_count(color)}/{self.slot_manager.capacity_per_color})."
+                f"  Phase 6: Released into {dest.upper()} Slot #{(slot_idx % 4) + 1} "
+                f"({self.slot_manager.get_status()[color]['occupied']}/{self.slot_manager.capacity_per_color})."
             )
             dispatch(target_drop, 350)
 
@@ -949,73 +1107,97 @@ class AutonomousSystemManager:
             dispatch(home_ticks, 700)
             self.trajectory_step = "idle"
 
+        except _ExecutionAborted:
+            self.trajectory_step = "ESTOP" if getattr(self, "is_estopped", False) else "idle"
+            self.logger.log("WARN", "  Motion halted immediately.")
         except Exception as e:
             self.logger.log("ERROR", f"Execution error: {e}")
         finally:
-            self.is_executing = False
-            self.active_target = None
+            if not _managed_batch:
+                self.is_executing = False
+                self.active_target = None
 
-    def sort_next(self):
-        """Sorts the next target in queue in a background thread."""
-        if not self.target_queue:
-            self.logger.log("WARN", "Queue is empty. Scan arena first.")
-            return
-        if self.is_executing:
-            self.logger.log("WARN", "Arm is currently busy executing a pick.")
-            return
+    def toggle_auto_sort(self, enable: Optional[bool] = None) -> Tuple[bool, str]:
+        """Pauses or resumes continuous auto-sorting (also clears E-Stop state on resume)."""
+        want = (not self.auto_sort_enabled or self.is_estopped) if enable is None else bool(enable)
+        if want:
+            if not self.can_move_arm:
+                msg = "Cannot enable Auto-Sort: xArm is disconnected."
+                self.logger.log("WARN", msg)
+                return False, msg
+            self.is_estopped = False
+            self._abort_event.clear()
+            if self.driver is not None:
+                self.driver.is_estopped = False
+            self.skipped_positions.clear()
+            self.auto_sort_enabled = True
+            self.countdown_deadline = None
+            self.trajectory_step = "idle"
+            self.auto_state = "IDLE" if self.can_use_camera else "NO_CAMERA"
+            msg = "Auto-Sort ARMED — watching arena for objects."
+            self.logger.log("SUCCESS", msg)
+            return True, msg
 
-        with self.frame_lock:
-            if self.captured_frames and not self.is_locked:
-                self.is_locked = True
-        self.connect_driver()
-        target = self.target_queue.pop(0)
-        threading.Thread(target=self.execute_pick_target, args=(target,), daemon=True).start()
-
-    def sort_all(self):
-        """Sequentially sorts all items in queue."""
-        if not self.target_queue:
-            self.logger.log("WARN", "Queue is empty. Scan arena first.")
-            return
-        if self.is_executing:
-            self.logger.log("WARN", "Arm is currently busy.")
-            return
-
-        with self.frame_lock:
-            if self.captured_frames and not self.is_locked:
-                self.is_locked = True
-
-        def run_all():
-            self.connect_driver()
-            while self.target_queue and self.running:
-                target = self.target_queue.pop(0)
-                self.execute_pick_target(target)
-                time.sleep(0.4)
-            self.logger.log("SUCCESS", "All scheduled targets completed!")
-
-        threading.Thread(target=run_all, daemon=True).start()
+        self.auto_sort_enabled = False
+        self.countdown_deadline = None
+        if not self.is_executing and not self.is_estopped:
+            self.auto_state = "PAUSED"
+        msg = "Auto-Sort PAUSED."
+        self.logger.log("INFO", msg)
+        return True, msg
 
     def emergency_stop(self):
-        """Immediately halts all motion and cuts servo torque."""
-        self.logger.log("ERROR", "EMERGENCY STOP TRIGGERED!")
+        """Immediately halts all motion, cancels pending batches, pauses auto-sort, and cuts torque."""
+        self.is_estopped = True
+        self.auto_sort_enabled = False
         self.is_executing = False
+        self._abort_event.set()
         self.active_target = None
+        self.countdown_deadline = None
+        self._consensus_buffer.clear()
+        self._tracked_positions = []
+        self.target_queue = []
+        self.auto_state = "ESTOP"
         self.trajectory_step = "ESTOP"
         if not self.dry_run and self.driver and self.driver.is_connected:
             try:
                 self.driver.emergency_stop()
             except Exception:
                 pass
+        self.logger.log("ERROR", "EMERGENCY STOP TRIGGERED — All arm motion and auto-sorting halted!")
 
-    def home_pose(self):
-        """Sends arm to neutral tucked home position."""
-        self.connect_driver()
+    def home_pose(self) -> Tuple[bool, str]:
+        """Sends arm to neutral tucked home position (gated on xArm connection)."""
+        if not self.can_move_arm:
+            msg = "Cannot move to Home Pose: xArm is disconnected."
+            self.logger.log("WARN", msg)
+            return False, msg
+
+        if self.is_executing:
+            self._abort_event.set()
+            self.is_executing = False
+            time.sleep(0.1)
+
+        if not self.connect_driver():
+            msg = "Cannot move to Home Pose: failed to connect to xArm."
+            self.logger.log("ERROR", msg)
+            return False, msg
+
+        self.is_estopped = False
+        self._abort_event.clear()
         if self.driver is not None:
             self.driver.is_estopped = False
+
         home_ticks = {1: self.open_claw_tick, 2: 500, 3: 500, 4: 500, 5: 500, 6: 500}
         self.current_joint_ticks = dict(home_ticks)
         if not self.dry_run and self.driver and self.driver.is_connected:
             self.driver.set_servo_positions(home_ticks, duration_ms=750)
-        self.logger.log("INFO", "Moved arm to Home Pose.")
+        self.trajectory_step = "idle"
+        if not self.is_executing:
+            self.auto_state = "IDLE" if self.auto_sort_enabled else "PAUSED"
+        msg = "Moved arm to Home Pose."
+        self.logger.log("INFO", msg)
+        return True, msg
 
 
 # Global Manager Instance
@@ -1070,20 +1252,31 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             cams = MANAGER.available_cameras_cache if (MANAGER and MANAGER.available_cameras_cache) else []
             active_cam = next((c for c in cams if c["index"] == (MANAGER.camera_idx if MANAGER else 0)), None)
 
+            rem_sec = None
+            if MANAGER and MANAGER.auto_state == "COUNTDOWN" and MANAGER.countdown_deadline is not None:
+                rem_sec = round(max(0.0, MANAGER.countdown_deadline - time.time()), 1)
+
             status_payload = {
                 "camera_connected": MANAGER.camera_connected if MANAGER else False,
+                "can_use_camera": MANAGER.can_use_camera if MANAGER else False,
                 "camera_idx": MANAGER.camera_idx if MANAGER else 0,
-                "camera_perm_ok": MANAGER.camera_perm_ok if MANAGER else True,
+                "camera_perm_ok": MANAGER.camera_perm_ok if MANAGER else False,
                 "active_camera": active_cam,
                 "available_cameras": cams,
                 "xarm_connected": MANAGER.xarm_connected if MANAGER else False,
+                "can_move_arm": MANAGER.can_move_arm if MANAGER else False,
                 "xarm_port": MANAGER.xarm_port if MANAGER else None,
                 "xarm_type": getattr(MANAGER, "xarm_type", None) if MANAGER else None,
                 "xarm_perm_ok": MANAGER.xarm_perm_ok if MANAGER else False,
                 "dry_run": MANAGER.dry_run if MANAGER else False,
-                "is_locked": MANAGER.is_locked if MANAGER else False,
-                "captured_count": len(MANAGER.captured_frames) if MANAGER else 0,
-                "target_capture_count": MANAGER.target_capture_count if MANAGER else 4,
+                "auto_sort_enabled": MANAGER.auto_sort_enabled if MANAGER else False,
+                "is_estopped": MANAGER.is_estopped if MANAGER else False,
+                "auto_state": MANAGER.auto_state if MANAGER else "NO_CAMERA",
+                "countdown_remaining_sec": rem_sec,
+                "countdown_reason": MANAGER.countdown_reason if MANAGER else "",
+                "debounce_sec": MANAGER.debounce_sec if MANAGER else 5.0,
+                "batch_completed": MANAGER.batch_completed if MANAGER else 0,
+                "batch_total": MANAGER.batch_total if MANAGER else 0,
                 "alignment_quality_pct": MANAGER.alignment_quality_pct if MANAGER else 0,
                 "align_prompts": MANAGER.align_prompts if MANAGER else [],
                 "clamp_claw_tick": MANAGER.clamp_claw_tick if MANAGER else 750,
@@ -1102,8 +1295,8 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             self.wfile.write(json.dumps(status_payload).encode("utf-8"))
             return
 
-        elif path in ("/stream/camera", "/stream/warped"):
-            self.handle_mjpeg_stream(path)
+        elif path == "/stream/camera":
+            self.handle_mjpeg_stream()
             return
 
         else:
@@ -1118,34 +1311,38 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                 data = json.loads(body.decode("utf-8"))
                 action = data.get("action")
 
-                res = {"success": True, "message": f"Action {action} processed"}
-                if action in ("snap_and_lock", "capture_frame"):
-                    MANAGER.snap_and_lock()
-                elif action == "lock_captures":
-                    MANAGER.lock_captures()
-                elif action in ("unlock_camera", "clear_captures"):
-                    MANAGER.unlock_camera()
+                res: Dict[str, Any] = {"success": True, "message": ""}
+                if action == "toggle_auto_sort":
+                    ok, msg = MANAGER.toggle_auto_sort()
+                    res = {"success": ok, "message": msg}
+                elif action == "pause_auto_sort":
+                    ok, msg = MANAGER.toggle_auto_sort(enable=False)
+                    res = {"success": ok, "message": msg}
+                elif action == "resume_auto_sort":
+                    ok, msg = MANAGER.toggle_auto_sort(enable=True)
+                    res = {"success": ok, "message": msg}
                 elif action == "reset_slots":
                     MANAGER.reset_slots()
+                    res = {"success": True, "message": "Container slots reset to 0/4."}
+                elif action == "clear_logs":
+                    MANAGER.logger.clear()
+                    res = {"success": True, "message": ""}
                 elif action in ("switch_camera", "set_camera"):
                     new_idx = int(data.get("camera_idx", data.get("index", 0)))
-                    MANAGER.switch_camera(new_idx)
-                    res = {"success": True, "message": f"Switched to camera index {new_idx}"}
-                elif action == "scan_arena":
-                    MANAGER.scan_arena_targets()
-                elif action == "sort_next":
-                    MANAGER.sort_next()
-                elif action == "sort_all":
-                    MANAGER.sort_all()
+                    ok = MANAGER.switch_camera(new_idx)
+                    res = {"success": ok, "message": f"Switched to camera index {new_idx}"}
                 elif action == "estop":
                     MANAGER.emergency_stop()
+                    res = {"success": True, "message": "Emergency stop triggered."}
                 elif action == "home":
-                    MANAGER.home_pose()
+                    ok, msg = MANAGER.home_pose()
+                    res = {"success": ok, "message": msg}
                 elif action == "check_hardware":
                     MANAGER._open_camera()
                     MANAGER.connect_driver()
+                    res = {"success": True, "message": "Hardware re-probed."}
                 else:
-                    res = {"success": False, "message": f"Unknown action: {action}"}
+                    res = {"success": False, "message": f"Unsupported action: {action}"}
 
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -1154,65 +1351,49 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 self.send_error(500, f"Error processing action: {e}")
 
-    def handle_mjpeg_stream(self, path: str):
-        """Generates on-demand multipart JPEG stream with per-frame JPEG caching."""
-        stream_kind = "warped" if path == "/stream/warped" else "camera"
+    def handle_mjpeg_stream(self):
+        """Generates on-demand multipart JPEG stream for Camera Align HUD with caching."""
         if MANAGER:
-            MANAGER.register_viewer(stream_kind, +1)
+            MANAGER.register_viewer(+1)
 
         self.send_response(200)
         self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
         self.send_header("Cache-Control", "no-cache, private")
         self.end_headers()
 
-        placeholder_jpg: Optional[bytes] = None
+        disconnected_jpg: Optional[bytes] = None
         sleep_sec = MANAGER.frame_interval_sec if MANAGER else 0.1
 
         try:
             while MANAGER is None or MANAGER.running:
                 jpeg_bytes: Optional[bytes] = None
-                if MANAGER:
+                if MANAGER and MANAGER.camera_connected:
                     with MANAGER.frame_lock:
-                        if stream_kind == "camera":
-                            if MANAGER.is_locked and MANAGER.latest_warped is not None:
-                                if MANAGER._cached_warped_seq == MANAGER._warped_seq and MANAGER._cached_warped_jpg is not None:
-                                    jpeg_bytes = MANAGER._cached_warped_jpg
-                                else:
-                                    ret, buf = cv2.imencode(".jpg", MANAGER.latest_warped, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
-                                    if ret:
-                                        jpeg_bytes = buf.tobytes()
-                                        MANAGER._cached_warped_jpg = jpeg_bytes
-                                        MANAGER._cached_warped_seq = MANAGER._warped_seq
+                        frame = MANAGER.latest_hud_frame if MANAGER.latest_hud_frame is not None else MANAGER.latest_frame
+                        if frame is not None:
+                            if MANAGER._cached_hud_seq == MANAGER._hud_seq and MANAGER._cached_hud_jpg is not None:
+                                jpeg_bytes = MANAGER._cached_hud_jpg
                             else:
-                                frame = MANAGER.latest_hud_frame if MANAGER.latest_hud_frame is not None else MANAGER.latest_frame
-                                if frame is not None:
-                                    if MANAGER._cached_hud_seq == MANAGER._hud_seq and MANAGER._cached_hud_jpg is not None:
-                                        jpeg_bytes = MANAGER._cached_hud_jpg
-                                    else:
-                                        ret, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
-                                        if ret:
-                                            jpeg_bytes = buf.tobytes()
-                                            MANAGER._cached_hud_jpg = jpeg_bytes
-                                            MANAGER._cached_hud_seq = MANAGER._hud_seq
-                        else:
-                            if MANAGER.latest_warped is not None:
-                                if MANAGER._cached_warped_seq == MANAGER._warped_seq and MANAGER._cached_warped_jpg is not None:
-                                    jpeg_bytes = MANAGER._cached_warped_jpg
-                                else:
-                                    ret, buf = cv2.imencode(".jpg", MANAGER.latest_warped, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
-                                    if ret:
-                                        jpeg_bytes = buf.tobytes()
-                                        MANAGER._cached_warped_jpg = jpeg_bytes
-                                        MANAGER._cached_warped_seq = MANAGER._warped_seq
+                                ret, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+                                if ret:
+                                    jpeg_bytes = buf.tobytes()
+                                    MANAGER._cached_hud_jpg = jpeg_bytes
+                                    MANAGER._cached_hud_seq = MANAGER._hud_seq
 
                 if jpeg_bytes is None:
-                    if placeholder_jpg is None:
-                        placeholder = np.full((300, 400, 3), 20, dtype=np.uint8)
-                        cv2.putText(placeholder, "AWAITING FRAME...", (50, 150),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (120, 120, 120), 2)
+                    if disconnected_jpg is None:
+                        placeholder = np.full((300, 480, 3), 20, dtype=np.uint8)
+                        cv2.putText(
+                            placeholder, "CAMERA DISCONNECTED", (80, 145),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, (100, 100, 220), 2, cv2.LINE_AA
+                        )
+                        cv2.putText(
+                            placeholder, "Connect USB webcam & click Re-Probe", (75, 180),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (140, 140, 160), 1, cv2.LINE_AA
+                        )
                         ok, buf = cv2.imencode(".jpg", placeholder, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
-                        placeholder_jpg = buf.tobytes() if ok else b""
-                    jpeg_bytes = placeholder_jpg
+                        disconnected_jpg = buf.tobytes() if ok else b""
+                    jpeg_bytes = disconnected_jpg
 
                 if jpeg_bytes:
                     self.wfile.write(b"--frame\r\n")
@@ -1227,7 +1408,7 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             pass
         finally:
             if MANAGER:
-                MANAGER.register_viewer(stream_kind, -1)
+                MANAGER.register_viewer(-1)
 
 
 def _get_local_ips() -> List[str]:
@@ -1246,11 +1427,12 @@ def _get_local_ips() -> List[str]:
 
 def main():
     global MANAGER
-    parser = argparse.ArgumentParser(description="xArm 1S Autonomous System Web Dashboard (RPi 5)")
+    parser = argparse.ArgumentParser(description="xArm 1S Autonomous System Web Dashboard (RPi 5 Auto-Watch)")
     parser.add_argument("--port", type=int, default=8080, help="Web server port (default: 8080)")
     parser.add_argument("--camera", type=int, default=0, help="Camera index (default: 0)")
     parser.add_argument("--serial_port", type=str, default="auto", help="Serial/HID port (default: auto)")
     parser.add_argument("--fps", type=float, default=10.0, help="Vision & MJPEG target FPS (default: 10)")
+    parser.add_argument("--debounce", type=float, default=5.0, help="Stability countdown seconds before auto-pick (default: 5.0)")
     parser.add_argument("--dry-run", action="store_true", help="Run in simulation mode without moving physical servos")
     args = parser.parse_args()
 
@@ -1259,6 +1441,7 @@ def main():
         port=args.serial_port,
         dry_run=args.dry_run,
         fps=args.fps,
+        debounce_sec=args.debounce,
     )
 
     port = args.port
@@ -1278,7 +1461,7 @@ def main():
     hostname = socket.gethostname()
     ips = _get_local_ips()
     print("\n" + "=" * 72)
-    print("  xArm 1S Autonomous Dashboard (Raspberry Pi 5 Standalone)")
+    print("  xArm 1S Autonomous Dashboard (RPi 5 Continuous Auto-Watch)")
     print(f"  mDNS URL : http://{hostname}.local:{port}")
     for ip in ips:
         print(f"  LAN URL  : http://{ip}:{port}")

@@ -640,15 +640,15 @@ class PlacementSlotManager:
         return len(self._occupied.get(color.strip().lower(), []))
 
     def get_status(self) -> Dict[str, Dict[str, int]]:
-        """Return occupied and capacity counts per color."""
+        """Return active cycle occupied count (0..capacity) and capacity per color."""
+        cap = self.capacity_per_color
         colors = sorted(set(["red", "green"] + list(self._occupied.keys())))
-        return {
-            c: {
-                "occupied": self.get_occupied_count(c),
-                "capacity": self.capacity_per_color,
-            }
-            for c in colors
-        }
+        status: Dict[str, Dict[str, int]] = {}
+        for c in colors:
+            raw = self.get_occupied_count(c)
+            occ = 0 if raw == 0 else ((raw - 1) % cap) + 1
+            status[c] = {"occupied": occ, "capacity": cap}
+        return status
 
 
 def get_compartment_target(

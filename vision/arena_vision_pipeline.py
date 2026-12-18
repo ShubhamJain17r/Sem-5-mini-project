@@ -329,6 +329,31 @@ class ArenaVisionPipeline:
         K, dist = self._get_scaled_intrinsics(frame.shape)
         return cv2.undistort(frame, K, dist)
 
+    def _undistort_aruco_corners(
+        self,
+        frame_shape: Tuple[int, ...],
+        precomputed_aruco: Optional[Tuple[Optional[List[np.ndarray]], Optional[np.ndarray]]],
+    ) -> Optional[Tuple[Optional[List[np.ndarray]], Optional[np.ndarray]]]:
+        """Map precomputed raw ArUco corners into undistorted image coordinates."""
+        if precomputed_aruco is None:
+            return None
+        corners, ids = precomputed_aruco
+        if (
+            not self.has_calibration
+            or self.camera_matrix is None
+            or self.dist_coeffs is None
+            or corners is None
+            or len(corners) == 0
+        ):
+            return precomputed_aruco
+        K, dist = self._get_scaled_intrinsics(frame_shape)
+        undist_corners: List[np.ndarray] = []
+        for c in corners:
+            pts = np.asarray(c, dtype=np.float32).reshape((-1, 1, 2))
+            u_pts = cv2.undistortPoints(pts, K, dist, P=K)
+            undist_corners.append(u_pts.reshape(c.shape).astype(np.float32))
+        return undist_corners, ids
+
     def detect_aruco_markers(self, frame: np.ndarray) -> Tuple[Optional[List[np.ndarray]], Optional[np.ndarray]]:
         """Detects ArUco markers and returns corners and IDs with edge padding to preserve quiet zones."""
         pad = 20
@@ -678,10 +703,15 @@ class ArenaVisionPipeline:
 
         return (round(r, 2), round(theta_arm, 2))
 
-    def detect_cubes(self, warped_frame: np.ndarray) -> List[DetectedCube]:
+    def detect_cubes(
+        self,
+        warped_frame: np.ndarray,
+        offset_px: Tuple[int, int] = (0, 0),
+    ) -> List[DetectedCube]:
         """
         Segments colored cubes in the rectified arena frame and computes their world & polar coordinates.
         """
+        off_u, off_v = float(offset_px[0]), float(offset_px[1])
         hsv = cv2.cvtColor(warped_frame, cv2.COLOR_BGR2HSV)
         detected_cubes: List[DetectedCube] = []
 
@@ -719,6 +749,10 @@ class ArenaVisionPipeline:
             # Robot Chassis Exclusion: Mask out Rows 3..5, Cols 2..4 (X in [100, 250], Y in [300, 450]) if within arena
             u_b1, v_b1 = self.world_to_pixel(100.0, 450.0)
             u_b2, v_b2 = self.world_to_pixel(250.0, 300.0)
+            u_b1 += int(round(off_u))
+            u_b2 += int(round(off_u))
+            v_b1 += int(round(off_v))
+            v_b2 += int(round(off_v))
             u_min = max(0, min(u_b1, u_b2))
             u_max = max(0, min(warped_frame.shape[1], max(u_b1, u_b2)))
             v_min = max(0, min(v_b1, v_b2))
@@ -753,47 +787,25 @@ class ArenaVisionPipeline:
                 while yaw > 45.0:
                     yaw -= 90.0
 
-                # Analyze rectangular block orientation & wrist roll (Motor 2) alignment
                 box_pts = cv2.boxPoints(rect)
-                p0, p1, p2, p3 = box_pts[0], box_pts[1], box_pts[2], box_pts[3]
-                d01 = float(np.linalg.norm(p1 - p0))
-                d12 = float(np.linalg.norm(p2 - p1))
-                if d01 >= d12:
-                    long_vec = p1 - p0
-                else:
-                    long_vec = p2 - p1
+                box_pts_rect = box_pts - np.array([off_u, off_v], dtype=np.float32)
+                u_rect = u_c - off_u
+                v_rect = v_c - off_v
 
-                long_dx = abs(float(long_vec[0]))
-                long_dy = abs(float(long_vec[1]))
-
-                # In rectified image: u (x-axis) is along World X, v (y-axis) is along World -Y.
-                # Motor 2 at neutral 500 ticks has claw jaws level (opening horizontally along World X, span 55mm).
-                # If block is elongated (aspect >= 1.25, e.g. 60x35mm craft blocks):
-                #   If long_dx > long_dy: longer dimension (60mm) is along World X.
-                #     The 55mm claw span cannot span 60mm; rotate Motor 2 CW by 90° (130 ticks)
-                #     so jaws open along World Y to clamp the narrow 35mm width safely!
-                #   Else: longer dimension is along World Y.
-                #     Narrow dimension (35mm) is already along World X; keep neutral roll at 500 ticks.
-                # If block is square (aspect < 1.25): compute face-aligned roll after polar transform.
-                if aspect >= 1.25:
-                    if long_dx > long_dy:
-                        gripper_roll_tick = 130
-                    else:
-                        gripper_roll_tick = 500
-                else:
-                    gripper_roll_tick = 500
+                # Keep Motor 2 (wrist_roll) permanently locked at neutral 500 (zero wrist gymnastics)
+                gripper_roll_tick = 500
 
                 # Oblique camera elevation correction for tall/glued cubes
                 bx, by, bw, bh = cv2.boundingRect(cnt)
                 if bh > bw * 1.3:
-                    v_base = by + bh
+                    v_base = (by + bh) - off_v
                     y_w_base = 275.0 - (v_base / self.scale_px_per_mm)
                     y_w = y_w_base + 12.5  # Half cube footprint offset
-                    u_c = bx + bw / 2.0
-                    x_w = 25.0 + (u_c / self.scale_px_per_mm)
+                    u_rect = (bx + bw / 2.0) - off_u
+                    x_w = 25.0 + (u_rect / self.scale_px_per_mm)
                     z_w = 19.05  # Doubled block center
                 else:
-                    x_w, y_w, _ = self.pixel_to_world(u_c, v_c)
+                    x_w, y_w, _ = self.pixel_to_world(u_rect, v_rect)
                     z_w = self.cube_center_z_mm   # Dynamic cube center Z from xarm_hardware.yaml
 
                 # 3D Parallax Correction using 5.0cm marker PnP extrinsics & 3.75x3.75x4.5cm geometry:
@@ -824,40 +836,28 @@ class ArenaVisionPipeline:
                         if dep_angle >= 80.0:
                             cam_x = max(25.0, min(325.0, cam_x))
                             cam_y = max(25.0, min(275.0, cam_y))
-                        # Blend apparent elevation from cube center Z (22.5mm) toward top face (36mm) when
-                        # visible side walls enlarge apparent footprint beyond top face area (37.5^2 = 1406mm^2).
+                        # Blend apparent elevation from cube center Z (22.5mm) toward 0.55*H (24.75mm)
+                        # matching the true 2D silhouette centroid of top face + visible side walls.
                         top_area_mm2 = self.cube_size_mm * self.cube_size_mm
                         apparent_mm2 = float(area) / (self.scale_px_per_mm * self.scale_px_per_mm)
                         excess_frac = max(0.0, min(1.0, (apparent_mm2 - top_area_mm2) / max(top_area_mm2 * 0.6, 1.0)))
-                        z_eff = z_w + excess_frac * (0.8 * self.cube_height_mm - z_w)
+                        z_eff = z_w + excess_frac * (0.55 * self.cube_height_mm - z_w)
                         x_w -= (x_w - cam_x) * (z_eff / cam_h)
                         y_w -= (y_w - cam_y) * (z_eff / cam_h)
 
-                # Clamp within physical arena bounds
-                x_w = max(25.0, min(325.0, x_w))
-                y_w = max(25.0, min(275.0, y_w))
+                # Clamp within physical arena board bounds (without clipping cubes near ArUco edges)
+                x_w = max(18.0, min(332.0, x_w))
+                y_w = max(18.0, min(282.0, y_w))
 
-                # Exclude Rows 3..5: objects must be within active picking Rows 6..10
-                if y_w > 280.0 or y_w < 20.0:
+                # Exclude Rows 3..5: objects must be within active picking Rows 6..11
+                if y_w > 285.0 or y_w < 15.0:
                     continue
 
                 r, th = self.world_to_arm_polar(x_w, y_w, "xarm_1")
 
-                # Align Motor 2 (wrist_roll) to the nearest flat cube face relative to arm heading (th)
-                # for r < 270mm (steep approach, phi <= -48°), preventing diagonal corner pinches on
-                # off-axis cubes near the ArUco columns/rows.
-                # For very far shallow picks (r >= 270mm), keep Motor 2 level at 500.
-                if aspect < 1.25:
-                    if r < 270.0:
-                        rel_ccw_deg = ((-yaw) - th + 45.0) % 90.0 - 45.0
-                        # On mounted xArm Motor 2, increasing ticks (>500) rotates CW from overhead view
-                        gripper_roll_tick = max(130, min(870, int(round(500.0 - rel_ccw_deg * (740.0 / 180.0)))))
-                    else:
-                        gripper_roll_tick = 500
-
                 # Reach envelope check (must be reachable by arm: 110 mm <= r <= 325 mm)
                 if 110.0 <= r <= 325.0:
-                    box_points = box_pts.astype(np.int32)
+                    box_points = box_pts_rect.astype(np.int32)
                     cube = DetectedCube(
                         color=color_key,
                         world_x=round(x_w, 2),
@@ -874,7 +874,7 @@ class ArenaVisionPipeline:
                         r2_mm=r,
                         theta2_deg=th,
                         requires_mutex=False,
-                        pixel_center=(round(u_c, 1), round(v_c, 1)),
+                        pixel_center=(round(u_rect, 1), round(v_rect, 1)),
                         bounding_box=box_points,
                         contour_area_px=float(area),
                         targetable=targetable,
@@ -989,19 +989,33 @@ class ArenaVisionPipeline:
         frame: np.ndarray,
         draw_grid: bool = True,
         precomputed_aruco: Optional[Tuple[Optional[List[np.ndarray]], Optional[np.ndarray]]] = None,
+        annotate: bool = True,
     ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], List[DetectedCube]]:
         """
         Full perception pipeline:
-          1. Undistort camera frame
-          2. Warp to metric arena grid
-          3. Detect colored cubes and calculate coordinates
-          4. Return (warped_raw, annotated_frame, detected_cubes)
+          1. Undistort camera frame & ArUco corners
+          2. Warp with 25mm margin so cubes near ArUco rows/columns are never clipped
+          3. Detect colored cubes (with Motor 2 roll locked at 500)
+          4. Return (warped_raw, annotated_frame_or_None, detected_cubes)
         """
         undistorted = self.undistort(frame)
-        warped = self.warp_arena(undistorted, precomputed_aruco=precomputed_aruco)
-        if warped is None:
+        undist_aruco = self._undistort_aruco_corners(frame.shape, precomputed_aruco)
+        if not self.H_locked:
+            self.calibrate_homography(undistorted, force_update=True, precomputed_aruco=undist_aruco)
+        if self.H_matrix is None:
             return None, None, []
 
-        cubes = self.detect_cubes(warped)
-        annotated = self.annotate_frame(warped, cubes, draw_grid=draw_grid)
+        pad_px = int(round(25.0 * self.scale_px_per_mm))
+        T_pad = np.array(
+            [[1.0, 0.0, float(pad_px)], [0.0, 1.0, float(pad_px)], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        H_padded = T_pad @ self.H_matrix.astype(np.float64)
+        warped_padded = cv2.warpPerspective(
+            undistorted, H_padded, (self.rect_w + 2 * pad_px, self.rect_h + 2 * pad_px)
+        )
+        warped = warped_padded[pad_px:pad_px + self.rect_h, pad_px:pad_px + self.rect_w]
+
+        cubes = self.detect_cubes(warped_padded, offset_px=(pad_px, pad_px))
+        annotated = self.annotate_frame(warped, cubes, draw_grid=draw_grid) if annotate else None
         return warped, annotated, cubes

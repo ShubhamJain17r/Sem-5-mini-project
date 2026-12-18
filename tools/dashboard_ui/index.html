@@ -232,6 +232,47 @@
 
     .btn-sm { padding: 3px 8px; font-size: 11px; }
 
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+      pointer-events: none;
+    }
+
+    .auto-state-banner {
+      padding: 6px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      font-family: var(--font-mono);
+      margin-bottom: 8px;
+      border: 1px solid var(--border-subtle);
+      background: #0f172a;
+      color: var(--text-main);
+    }
+    .auto-state-banner.idle { border-color: #10b981; color: #6ee7b7; background: rgba(16, 185, 129, 0.12); }
+    .auto-state-banner.countdown { border-color: #f59e0b; color: #fde68a; background: rgba(245, 158, 11, 0.15); }
+    .auto-state-banner.sorting { border-color: #3b82f6; color: #93c5fd; background: rgba(59, 130, 246, 0.15); }
+    .auto-state-banner.paused { border-color: #64748b; color: #cbd5e1; background: rgba(100, 116, 139, 0.15); }
+    .auto-state-banner.error { border-color: #ef4444; color: #fecaca; background: rgba(239, 68, 68, 0.16); }
+
+    .camera-disconnected-overlay {
+      position: absolute;
+      inset: 0;
+      background: rgba(11, 15, 25, 0.92);
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      color: #fca5a5;
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-weight: 600;
+      text-align: center;
+      padding: 16px;
+      z-index: 5;
+    }
+
     /* Dashboard Layout Grid */
     .dashboard-layout {
       display: grid;
@@ -598,10 +639,9 @@
 
     <!-- Header Actions -->
     <div class="header-actions">
-      <button id="btn-capture-frame" class="btn-primary" onclick="triggerAction('capture_frame')">📸 Capture Frame (0/4)</button>
-      <button class="btn-secondary" onclick="triggerAction('home')">Home Pose</button>
-      <button class="btn-success" onclick="triggerAction('sort_all')">▶ Start Sort</button>
-      <button class="btn-danger" onclick="triggerAction('estop')">🛑 E-Stop</button>
+      <button id="btn-toggle-autosort" class="btn-secondary" onclick="triggerAction('toggle_auto_sort')">⏸ Pause Auto-Sort</button>
+      <button id="btn-home" class="btn-secondary" onclick="triggerAction('home')">Home Pose</button>
+      <button id="btn-estop" class="btn-danger" onclick="triggerAction('estop')">🛑 E-Stop</button>
     </div>
   </header>
 
@@ -613,8 +653,12 @@
 
       <!-- Camera Guidance & ArUco HUD -->
       <div class="card" style="flex-shrink: 0;">
+        <div id="auto-state-banner" class="auto-state-banner">
+          INITIALIZING AUTO-WATCH...
+        </div>
+
         <div id="webcam-warning-banner" class="webcam-notice">
-          ⚠️ <b>Laptop Webcam Active</b>: You are currently capturing from your integrated laptop camera. If using an overhead USB camera, select it from the Video Device dropdown above.
+          ⚠️ <b>Integrated Camera Active</b>: If using an overhead USB camera, select it from the Video Device dropdown above.
         </div>
 
         <div class="camera-hud-bar">
@@ -653,34 +697,31 @@
           </div>
 
           <div style="display: flex; gap: 6px;">
-            <button id="btn-lock-sim" class="btn-secondary btn-sm" onclick="triggerAction('lock_captures')" style="display: none;">🔒 Lock Captures</button>
-            <button id="btn-freeze-toggle" class="btn-secondary btn-sm" onclick="toggleFreeze()">🔄 Reset Captures</button>
             <button class="btn-secondary btn-sm" onclick="triggerAction('check_hardware')">Re-Probe</button>
           </div>
         </div>
 
         <div class="camera-guidance-line">
           <span id="hud-status-text">
-            Hold camera overhead (~95% aligned). Press <b>Spacebar</b> 3–4 times to capture optimal consensus, then you can remove the camera.
+            Fixed-stand continuous auto-watch active. Place objects in the arena and step back — sorting begins automatically after 5s of stillness.
           </span>
-          <span style="font-size: 10px; color: var(--text-dim); font-family: var(--font-mono);">Shortcuts: Space=Capture (3–4x), H=Home, S=Sort</span>
+          <span style="font-size: 10px; color: var(--text-dim); font-family: var(--font-mono);">Shortcuts: H=Home, Esc=E-Stop</span>
         </div>
       </div>
 
-      <!-- Viewport Display -->
+      <!-- Viewport Display (Camera Align HUD Only) -->
       <div class="card viewport-card">
         <div class="card-header">
-          <div class="card-title">Viewport Display</div>
-          <div class="tab-group">
-            <button id="tab-camera" class="tab-item active" onclick="switchViewportTab('camera')">Camera Align HUD</button>
-            <button id="tab-warped" class="tab-item" onclick="switchViewportTab('warped')">Rectified Grid (2px/mm)</button>
-          </div>
+          <div class="card-title">Camera Align HUD (Live Auto-Watch)</div>
         </div>
 
         <div class="viewport-screen">
-          <img id="active-viewport-img" class="viewport-img" src="/stream/camera" alt="Vision Stream">
-          <div id="viewport-overlay-label" class="viewport-tag">CAMERA ALIGNMENT HUD (ALIGN_CAMERA)</div>
-          <div id="freeze-indicator" class="freeze-indicator">FRAME FROZEN (STATIONARY SCAN)</div>
+          <img id="active-viewport-img" class="viewport-img" src="/stream/camera" alt="Camera Align HUD Stream">
+          <div id="viewport-overlay-label" class="viewport-tag">CAMERA ALIGNMENT HUD</div>
+          <div id="camera-disconnected-overlay" class="camera-disconnected-overlay">
+            <span>📷 CAMERA DISCONNECTED</span>
+            <span style="font-size: 11px; color: var(--text-muted); font-weight: 400;">Connect USB webcam and click Re-Probe</span>
+          </div>
         </div>
       </div>
 
@@ -699,8 +740,6 @@
             <span id="slot-green-pill" style="font-size: 11px; background: rgba(16, 185, 129, 0.15); border: 1px solid rgba(16, 185, 129, 0.4); padding: 1px 6px; border-radius: 4px; font-family: var(--font-mono); color: #6ee7b7;">Green: 0/4</span>
           </div>
           <div style="display: flex; gap: 6px;">
-            <button class="btn-secondary btn-sm" onclick="triggerAction('scan_arena')">Scan Arena</button>
-            <button class="btn-secondary btn-sm" onclick="triggerAction('sort_next')">Sort Next</button>
             <button class="btn-secondary btn-sm" onclick="triggerAction('reset_slots')" title="Reset occupied container slots after emptying trays">🔄 Reset Slots</button>
           </div>
         </div>
@@ -715,14 +754,14 @@
                 <th>Color</th>
                 <th>Arena (X, Y)</th>
                 <th>Reach (r)</th>
-                <th>Roll Tick</th>
+                <th>Base Yaw (θ)</th>
                 <th>Container</th>
               </tr>
             </thead>
             <tbody id="target-table-body">
               <tr>
                 <td colspan="6" style="text-align: center; color: var(--text-dim); padding: 16px;">
-                  No targets scanned. Click <b>[Snap Frame]</b> to acquire objects.
+                  Arena clear — watching automatically for Red &amp; Green objects.
                 </td>
               </tr>
             </tbody>
@@ -731,12 +770,12 @@
 
         <!-- Trajectory Progression Pipeline -->
         <div class="trajectory-sequence">
-          <div id="step-standoff" class="seq-step">1. Hover (Z=80)</div>
-          <div id="step-plunge" class="seq-step">2. Plunge (Z=16)</div>
+          <div id="step-standoff" class="seq-step">1. Face &amp; Hover</div>
+          <div id="step-plunge" class="seq-step">2. Plunge</div>
           <div id="step-clamp" class="seq-step">3. Grip (750)</div>
           <div id="step-lift" class="seq-step">4. Lift (Z=90)</div>
           <div id="step-rear" class="seq-step">5. Rear Transit</div>
-          <div id="step-drop" class="seq-step">6. Release (250)</div>
+          <div id="step-drop" class="seq-step">6. Release</div>
         </div>
       </div>
 
@@ -759,29 +798,8 @@
   </div>
 
   <script>
-    let activeTab = 'camera';
-    let isFrameFrozen = false;
-    let prevIsLocked = false;
     let knownCamerasKey = '';
-
-    // Switch Viewport Tabs (supports manual click and programmatic transitions)
-    function switchViewportTab(tabName) {
-      activeTab = tabName;
-      document.querySelectorAll('.tab-item').forEach(btn => btn.classList.remove('active'));
-      const targetBtn = document.getElementById(`tab-${tabName}`);
-      if (targetBtn) targetBtn.classList.add('active');
-
-      const img = document.getElementById('active-viewport-img');
-      const label = document.getElementById('viewport-overlay-label');
-
-      if (tabName === 'warped') {
-        img.src = '/stream/warped?' + Date.now();
-        label.innerText = 'WARPED ARENA GRID (2.0 PX/MM)';
-      } else {
-        img.src = '/stream/camera?' + Date.now();
-        label.innerText = isFrameFrozen ? 'LOCKED RECTIFIED GRID' : 'CAMERA ALIGNMENT HUD (ALIGN_CAMERA)';
-      }
-    }
+    let lastRenderedLogId = 0;
 
     // Camera Switch Event
     function onCameraChanged() {
@@ -846,11 +864,6 @@
       }
     }
 
-    // Reset / Unlock Captures
-    function toggleFreeze() {
-      triggerAction('clear_captures');
-    }
-
     // Generic Action Trigger
     function triggerAction(actionName) {
       fetch('/api/action', {
@@ -861,7 +874,7 @@
       .then(r => r.json())
       .then(data => {
         if (data.message) {
-          appendTerminal('info', data.message);
+          appendTerminal(data.success === false ? 'warn' : 'info', data.message);
         }
         refreshStatus();
       })
@@ -891,18 +904,24 @@
     }
 
     function updateBadges(data) {
-      // 1. Camera Badge
+      // 1. Camera Badge & Disconnected Overlay
       const bCam = document.getElementById('badge-camera');
       const tCam = document.getElementById('txt-camera');
+      const camOverlay = document.getElementById('camera-disconnected-overlay');
+      const camImg = document.getElementById('active-viewport-img');
       if (data.camera_connected) {
         bCam.className = 'status-badge connected';
         tCam.innerText = `Camera: /dev/video${data.camera_idx} (Active)`;
+        if (camOverlay) camOverlay.style.display = 'none';
+        if (camImg) camImg.style.opacity = '1';
       } else {
         bCam.className = 'status-badge disconnected';
-        tCam.innerText = `Camera: /dev/video${data.camera_idx} (No Signal)`;
+        tCam.innerText = `Camera: /dev/video${data.camera_idx} (Disconnected)`;
+        if (camOverlay) camOverlay.style.display = 'flex';
+        if (camImg) camImg.style.opacity = '0.15';
       }
 
-      // 2. xArm Badge (Explicitly reports physical connection)
+      // 2. xArm Badge & Strict Hardware Gating
       const bArm = document.getElementById('badge-xarm');
       const tArm = document.getElementById('txt-xarm');
       if (data.xarm_connected) {
@@ -911,50 +930,86 @@
         const iface = data.xarm_type ? ` (${data.xarm_type.toUpperCase()})` : '';
         tArm.innerText = `xArm: Connected [${portStr}${iface}]`;
         bArm.title = `Physical manipulator connected on ${data.xarm_port}`;
+      } else if (data.dry_run) {
+        bArm.className = 'status-badge warning';
+        tArm.innerText = 'xArm: Disconnected (Dry-Run Sim)';
+        bArm.title = 'Dry-run simulation mode';
       } else {
         bArm.className = 'status-badge disconnected';
-        tArm.innerText = 'xArm: Disconnected (Simulation)';
-        bArm.title = 'Physical robot not detected. Check USB cable and run: sudo chmod 666 /dev/hidraw* /dev/ttyUSB*';
+        tArm.innerText = 'xArm: Disconnected';
+        bArm.title = 'Physical robot not detected. Connect xArm USB cable and click Re-Probe.';
       }
 
-      // 3. Mode Badge
+      const canMove = Boolean(data.can_move_arm);
+      const btnToggle = document.getElementById('btn-toggle-autosort');
+      const btnHome = document.getElementById('btn-home');
+      const btnEstop = document.getElementById('btn-estop');
+      if (btnToggle) {
+        btnToggle.disabled = !canMove;
+        if (data.auto_sort_enabled && !data.is_estopped) {
+          btnToggle.innerText = '⏸ Pause Auto-Sort';
+          btnToggle.className = 'btn-secondary';
+        } else {
+          btnToggle.innerText = '▶ Resume Auto-Sort';
+          btnToggle.className = 'btn-success';
+        }
+      }
+      if (btnHome) btnHome.disabled = !canMove;
+      if (btnEstop) btnEstop.disabled = !canMove;
+
+      // 3. Mode / Auto-State Badge & Banner
       const bMode = document.getElementById('badge-mode');
       const tMode = document.getElementById('txt-mode');
+      const banner = document.getElementById('auto-state-banner');
+      const state = data.auto_state || 'IDLE';
+      const qLen = (data.target_queue || []).length;
+
       if (data.dry_run) {
         bMode.className = 'status-badge warning';
-        tMode.innerText = 'Mode: Dry-Run (Safety)';
+        tMode.innerText = `Mode: Dry-Run (${state})`;
+      } else if (state === 'ESTOP') {
+        bMode.className = 'status-badge disconnected';
+        tMode.innerText = 'Mode: E-STOPPED';
+      } else if (state === 'PAUSED') {
+        bMode.className = 'status-badge warning';
+        tMode.innerText = 'Mode: Paused';
       } else {
         bMode.className = 'status-badge connected';
-        tMode.innerText = 'Mode: Live Execution';
+        tMode.innerText = 'Mode: Auto-Watch';
       }
 
-      // 4. Capture & Freeze Status (auto-replace camera view with 3D simulation once locked)
-      const nowLocked = data.is_locked || false;
-      isFrameFrozen = nowLocked;
-      const capCount = data.captured_count || 0;
-      const capTarget = data.target_capture_count || 4;
-      document.getElementById('freeze-indicator').style.display = isFrameFrozen ? 'block' : 'none';
-      const capBtn = document.getElementById('btn-capture-frame');
-      if (capBtn) {
-        capBtn.innerText = `📸 Capture Frame (${capCount}/${capTarget})`;
-      }
-      const lockSimBtn = document.getElementById('btn-lock-sim');
-      if (lockSimBtn) {
-        lockSimBtn.style.display = (capCount > 0 && !nowLocked) ? 'inline-block' : 'none';
-      }
-      const freezeBtn = document.getElementById('btn-freeze-toggle');
-      if (freezeBtn) {
-        freezeBtn.innerText = capCount > 0 ? `🔄 Reset (${capCount})` : '🔄 Reset Captures';
+      if (banner) {
+        if (state === 'ESTOP' || data.is_estopped) {
+          banner.className = 'auto-state-banner error';
+          banner.innerText = '🛑 EMERGENCY STOPPED — Click "Resume Auto-Sort" or "Home Pose" to recover.';
+        } else if (!data.camera_connected || state === 'NO_CAMERA') {
+          banner.className = 'auto-state-banner error';
+          banner.innerText = '📷 NO CAMERA — Connect USB webcam to begin watching arena.';
+        } else if (state === 'WAITING_FOR_XARM') {
+          banner.className = 'auto-state-banner error';
+          banner.innerText = `⚠️ DETECTED ${qLen} OBJECT(S) — Waiting for xArm USB connection...`;
+        } else if (state === 'PAUSED' || !data.auto_sort_enabled) {
+          banner.className = 'auto-state-banner paused';
+          banner.innerText = '⏸ AUTO-SORT PAUSED — Watching arena only (click Resume Auto-Sort to enable picking).';
+        } else if (state === 'SORTING') {
+          const done = Math.min((data.batch_completed || 0) + 1, Math.max(1, data.batch_total || 1));
+          const tot = Math.max(1, data.batch_total || 1);
+          banner.className = 'auto-state-banner sorting';
+          banner.innerText = `🤖 AUTO-SORTING OBJECT ${done}/${tot} (${(data.trajectory_step || 'moving').toUpperCase()})...`;
+        } else if (state === 'COUNTDOWN') {
+          const rem = (data.countdown_remaining_sec !== null && data.countdown_remaining_sec !== undefined)
+            ? data.countdown_remaining_sec.toFixed(1)
+            : '5.0';
+          const reason = data.countdown_reason === 'motion' ? 'Motion detected — resetting wait' : 'Stabilizing scene';
+          banner.className = 'auto-state-banner countdown';
+          banner.innerText = `⏱ DETECTED ${qLen} OBJECT(S) — ${reason}: picking in ${rem}s...`;
+        } else {
+          banner.className = 'auto-state-banner idle';
+          banner.innerText = '👁 IDLE — Watching arena continuously for Red & Green objects...';
+        }
       }
 
-      if (nowLocked && !prevIsLocked && activeTab === 'camera') {
-        switchViewportTab('warped');
-      } else if (!nowLocked && prevIsLocked && activeTab === 'warped') {
-        switchViewportTab('camera');
-      }
-      prevIsLocked = nowLocked;
-
-      // 5. Update Container Slot Status Pills
+      // 4. Update Container Slot Status Pills
       const slots = data.slot_status || {};
       const redSlot = slots.red || { occupied: 0, capacity: 4 };
       const greenSlot = slots.green || { occupied: 0, capacity: 4 };
@@ -965,6 +1020,26 @@
     }
 
     function updateOpticalHud(data) {
+      const qEl = document.getElementById('val-quality');
+      const hEl = document.getElementById('val-height');
+      const aEl = document.getElementById('val-angle');
+      const sEl = document.getElementById('hud-status-text');
+
+      if (!data.camera_connected) {
+        [0, 1, 2, 3].forEach(id => {
+          const dot = document.getElementById(`dot-m${id}`);
+          if (dot) dot.className = 'marker-dot';
+        });
+        if (qEl) { qEl.innerText = '--%'; qEl.className = 'metric-value'; }
+        if (hEl) { hEl.innerText = '-- cm'; hEl.className = 'metric-value'; }
+        if (aEl) { aEl.innerText = '--°'; aEl.className = 'metric-value'; }
+        if (sEl) {
+          sEl.style.color = '#fca5a5';
+          sEl.innerText = 'Camera disconnected — connect USB webcam and click Re-Probe.';
+        }
+        return;
+      }
+
       const markers = data.aruco_reports || {};
       [0, 1, 2, 3].forEach(id => {
         const dot = document.getElementById(`dot-m${id}`);
@@ -975,11 +1050,6 @@
           dot.className = 'marker-dot';
         }
       });
-
-      const qEl = document.getElementById('val-quality');
-      const hEl = document.getElementById('val-height');
-      const aEl = document.getElementById('val-angle');
-      const sEl = document.getElementById('hud-status-text');
 
       const qPct = data.alignment_quality_pct || 0;
       if (qEl) {
@@ -1005,22 +1075,14 @@
         aEl.className = 'metric-value';
       }
 
-      const capCount = data.captured_count || 0;
-      const capTarget = data.target_capture_count || 4;
       const prompts = (data.align_prompts || []).join(' | ');
-      if (data.is_locked) {
-        sEl.style.color = 'var(--accent-green)';
-        sEl.innerText = `Consensus locked (${capCount}/${capTarget} frames) — Simulation active! You may remove the camera & press S (Start Sort).`;
-      } else if (capCount > 0) {
-        sEl.style.color = 'var(--accent-green)';
-        sEl.innerText = `Captured ${capCount}/${capTarget}! Live feed active — press Spacebar for next frame (or click Lock & Sim / press S when done).`;
-      } else if (data.all_markers_locked) {
-        sEl.style.color = (qPct >= 93) ? 'var(--accent-green)' : 'var(--accent-amber)';
-        sEl.innerText = `Align ${qPct}% (${prompts || 'Ready'}) — Press Spacebar 3–4 times (${capCount}/${capTarget} captured).`;
+      if (data.all_markers_locked) {
+        sEl.style.color = (qPct >= 90) ? 'var(--accent-green)' : 'var(--accent-amber)';
+        sEl.innerText = `Stand locked at ${qPct}% (${prompts || 'Ready'}) — continuous auto-watch active.`;
       } else {
         sEl.style.color = 'var(--text-muted)';
         const prefix = prompts ? `${prompts} — ` : '';
-        sEl.innerText = `${prefix}Align camera overhead until M0–M3 turn green (~95%), then press Spacebar 3–4 times (${capCount}/${capTarget} captured).`;
+        sEl.innerText = `${prefix}Ensure all 4 ArUco markers (M0–M3) are visible inside the fixed camera view.`;
       }
     }
 
@@ -1041,18 +1103,18 @@
 
       counter.innerText = `${queue.length} blocks`;
       if (queue.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="6" style="text-align: center; color: var(--text-dim); padding: 16px;">
-          No targets scanned. Press <b>Spacebar</b> 3–4 times to capture consensus.
-        </td></tr>`;
+        const emptyMsg = data.camera_connected
+          ? 'Arena clear — watching automatically for Red &amp; Green objects.'
+          : 'Camera disconnected — connect USB webcam to detect objects.';
+        tbody.innerHTML = `<tr><td colspan="6" style="text-align: center; color: var(--text-dim); padding: 16px;">${emptyMsg}</td></tr>`;
         return;
       }
 
       let rows = '';
       queue.forEach((item, idx) => {
         const color = (item.color || 'red').toLowerCase();
-        const dest = color === 'red' ? 'Red Box (Yaw 650)' : 'Green Box (Yaw 354)';
-        const rollDeg = Math.round((item.roll_tick - 500) * 180.0 / 740.0);
-        const rollStr = item.roll_tick === 500 ? '500 (Level)' : `${item.roll_tick} (${rollDeg >= 0 ? '+' : ''}${rollDeg}°)`;
+        const dest = color === 'red' ? 'Red Box' : 'Green Box';
+        const yawStr = `${item.theta_arm >= 0 ? '+' : ''}${item.theta_arm.toFixed(1)}°`;
         const obsNote = item.observations ? ` [${item.observations}/${item.total_frames}f, σ=${item.std_mm}mm]` : '';
         const isActive = (idx === 0 && data.is_executing);
 
@@ -1061,7 +1123,7 @@
           <td><span class="color-pill ${color}"></span>${color.toUpperCase()}</td>
           <td>(${item.world_x.toFixed(1)}, ${item.world_y.toFixed(1)})${obsNote}</td>
           <td>${item.reach_r.toFixed(1)} mm</td>
-          <td>${rollStr}</td>
+          <td>${yawStr}</td>
           <td>${dest}</td>
         </tr>`;
       });
@@ -1072,6 +1134,7 @@
       const step = data.trajectory_step || 'idle';
       const steps = ['standoff', 'plunge', 'clamp', 'lift', 'rear', 'drop'];
       const stepMap = {
+        'face': 'standoff',
         'hover': 'standoff',
         'standoff': 'standoff',
         'plunge': 'plunge',
@@ -1094,13 +1157,39 @@
 
     function updateTerminalLogs(logs) {
       const win = document.getElementById('terminal-output');
-      win.innerHTML = '';
-      logs.forEach(l => {
+      if (!logs || logs.length === 0) {
+        if (lastRenderedLogId !== 0 || win.childElementCount > 0) {
+          win.innerHTML = '';
+          lastRenderedLogId = 0;
+        }
+        return;
+      }
+
+      const newestId = logs[logs.length - 1].id || 0;
+      if (newestId < lastRenderedLogId) {
+        win.innerHTML = '';
+        lastRenderedLogId = 0;
+      }
+
+      const newLogs = logs.filter(l => (l.id || 0) > lastRenderedLogId);
+      if (newLogs.length === 0) {
+        return;
+      }
+
+      newLogs.forEach(l => {
         const div = document.createElement('div');
-        div.className = `term-line term-${l.level.toLowerCase()}`;
+        div.className = `term-line term-${(l.level || 'info').toLowerCase()}`;
         div.innerText = `[${l.time}] [${l.level}] ${l.msg}`;
         win.appendChild(div);
+        if ((l.id || 0) > lastRenderedLogId) {
+          lastRenderedLogId = l.id;
+        }
       });
+
+      while (win.childElementCount > 150) {
+        win.removeChild(win.firstChild);
+      }
+
       if (document.getElementById('chk-autoscroll').checked) {
         win.scrollTop = win.scrollHeight;
       }
@@ -1120,24 +1209,27 @@
 
     function clearTerminal() {
       document.getElementById('terminal-output').innerHTML = '';
+      lastRenderedLogId = 0;
+      fetch('/api/action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'clear_logs' })
+      }).catch(() => {});
     }
 
-    // Keyboard Shortcuts
+    // Keyboard Shortcuts (H = Home, Esc = E-Stop when xArm available)
     window.addEventListener('keydown', (e) => {
       if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
-      if (e.code === 'Space') {
-        e.preventDefault();
-        triggerAction('snap_and_lock');
-      } else if (e.key === 'h' || e.key === 'H') {
-        triggerAction('home');
-      } else if (e.key === 's' || e.key === 'S') {
-        triggerAction('sort_all');
+      if (e.key === 'h' || e.key === 'H') {
+        const btn = document.getElementById('btn-home');
+        if (btn && !btn.disabled) triggerAction('home');
       } else if (e.key === 'Escape') {
-        triggerAction('estop');
+        const btn = document.getElementById('btn-estop');
+        if (btn && !btn.disabled) triggerAction('estop');
       }
     });
 
-    // Start polling status every 400ms
+    // Start polling status every 800ms
     setInterval(refreshStatus, 800);
     refreshStatus();
   </script>

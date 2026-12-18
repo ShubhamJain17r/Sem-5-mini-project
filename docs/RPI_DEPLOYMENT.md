@@ -1,6 +1,6 @@
-# Raspberry Pi 5 Deployment Guide (No Git on RPi)
+# Raspberry Pi 5 Deployment & Operation Guide (No Git on RPi)
 
-Develop on your laptop (`rpi-deployment` branch), sync incremental updates to your Raspberry Pi 5 over SSH using `rsync`, and operate the system from your laptop browser.
+Develop on your laptop (`rpi-deployment` branch), sync incremental updates to your Raspberry Pi 5 over SSH using `rsync`, and operate the hands-free dashboard from your laptop browser.
 
 ---
 
@@ -51,7 +51,7 @@ Useful flags:
 
 ---
 
-## 4. Access Dashboard from Laptop Browser
+## 4. Access & Operate from Laptop Browser
 
 - **Direct LAN / mDNS:** Open `http://karan.local:8080` or `http://<RPI_IP>:8080`
 - **Via SSH tunnel (if port 8080 is blocked on your network):**
@@ -60,13 +60,44 @@ Useful flags:
   ```
   Then open `http://localhost:8080`.
 
-### Container Slot Tracking
-- Red and Green containers each have **4 non-overlapping 2×2 slots** (`Red: 0/4`, `Green: 0/4`).
-- Occupied slots persist across scans and batches until you click **🔄 Reset Slots** in the dashboard after emptying the physical containers.
+### Continuous Auto-Watch Workflow (No Spacebar Needed)
+1. **Armed on Launch:** The fixed-stand camera continuously watches the arena in `IDLE`.
+2. **Place Objects & Step Back:** Detected Red/Green blocks appear immediately in **Golden Zone Targets**, starting a **5.0-second stability countdown** (any new object, shift `> 15 mm`, or hand motion resets the timer).
+3. **Face-First Zero-Roll Sort:** After 5.0s of stillness, the arm rotates upright (`Motor 6`) to directly face each object with `Motor 2` (`wrist_roll`) locked level at `500`, picks it, places it into the next non-overlapping 2×2 slot (`56 mm` spacing), returns to `Home Pose`, and resumes watching automatically.
+4. **Controls:** **⏸ Pause / ▶ Resume Auto-Sort**, **Home Pose**, **🔄 Reset Slots**, and **🛑 E-Stop** (halting motion immediately). Arm buttons are disabled automatically whenever the xArm USB is unplugged.
 
 ---
 
-## 5. Optional: Auto-Start on Boot (`systemd`)
+## 5. Multi-Wi-Fi Priority Setup (Room Wi-Fi + Showcase Phone Hotspot)
+
+Raspberry Pi OS Bookworm uses NetworkManager (`nmcli`), so you can configure the Pi to connect to **Karan's room Wi-Fi** by default in his room, while automatically preferring **your phone's hotspot** whenever your hotspot is turned on for a showcase:
+
+```bash
+# 1. Check your active Wi-Fi profile name (while connected to your phone hotspot)
+nmcli connection show --active
+
+# 2. Give your phone hotspot higher priority (20) + auto-connect
+sudo nmcli connection modify "<YOUR_HOTSPOT_NAME>" \
+  connection.autoconnect yes \
+  connection.autoconnect-priority 20
+
+# 3. Save Karan's room Wi-Fi with normal priority (10) without dropping your current SSH session
+sudo nmcli connection add type wifi \
+  con-name "karans-wifi" \
+  ifname wlan0 \
+  ssid "<KARANS_WIFI_SSID>" \
+  wifi-sec.key-mgmt wpa-psk \
+  wifi-sec.psk "<KARANS_WIFI_PASSWORD>" \
+  connection.autoconnect yes \
+  connection.autoconnect-priority 10
+
+# 4. Verify saved profiles & priorities
+nmcli -f NAME,TYPE,AUTOCONNECT,AUTOCONNECT-PRIORITY connection show
+```
+
+---
+
+## 6. Optional: Auto-Start on Boot (`systemd`)
 
 ```bash
 cd ~/Sem-5-mini-project

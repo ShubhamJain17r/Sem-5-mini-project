@@ -1,10 +1,11 @@
 # xArm 1S Autonomous Sorting — Raspberry Pi 5 Edition
 
-Lightweight, standalone Python controller and web dashboard for the **Hiwonder xArm 1S** and **USB webcam**, tuned for **Raspberry Pi 5 (4 GB RAM / 16 GB microSD)** headless operation.
+Lightweight, standalone Python controller and web dashboard for the **Hiwonder xArm 1S** and **fixed overhead USB webcam**, tuned for **Raspberry Pi 5 (4 GB RAM / 16 GB microSD)** headless operation.
 
-- **Zero ROS 2 / Docker overhead:** Pure Python (`sorting_arm/`, `vision/`, `tools/autonomous_dashboard.py`).
-- **Low CPU / RAM / SD-card footprint:** Single-pass ArUco detection, on-demand ~10 FPS MJPEG streaming with JPEG caching, RAM-only frame capture (no SD card writes), and `opencv-python-headless`.
-- **Non-overlapping container placement:** 2×2 rear-flip IK slots (`45 mm` spacing) per color container (`Red` & `Green`) with persistent slot tracking and a **Reset Slots** button in the UI.
+- **100% Hands-Free Auto-Watch & 5s Stability Loop:** Watches the arena continuously from your fixed stand; when Red/Green objects appear, it waits **5 seconds** of stillness (resetting on any new cube, shift, or hand motion), computes multi-frame median coordinates, and sorts Nearest-First automatically before resuming watch.
+- **Zero Wrist Gymnastics & Near-ArUco Accuracy:** `Motor 2` (`wrist_roll`) stays locked at `500`; the upright arm rotates `Motor 6` (`base_yaw`) to directly face each object first, with a `25 mm` padded homography warp and `0.55×` silhouette parallax correction for edge/corner accuracy.
+- **Non-Overlapping Container Placement:** 2×2 rear-flip IK slots (`56 mm` spacing) cycling cleanly across `1→2→3→4` per color container (`Red` & `Green`) with persistent counters and a **🔄 Reset Slots** button.
+- **RPi 5 Lightweight Design:** Single-pass ArUco detection, `10 FPS` MJPEG Camera Align HUD with JPEG caching, RAM-only processing (no SD card writes), `opencv-python-headless`, and strict hardware disconnection gating.
 
 ## Quick Start
 
@@ -25,4 +26,4 @@ Lightweight, standalone Python controller and web dashboard for the **Hiwonder x
 4. **Open Dashboard on Laptop Browser:**
    `http://<RPI_IP_OR_HOST>:8080` (e.g., `http://karan.local:8080`)
 
-See [docs/RPI_DEPLOYMENT.md](docs/RPI_DEPLOYMENT.md) for optional `systemd` auto-start, SSH tunneling, and troubleshooting.
+See [docs/RPI_DEPLOYMENT.md](docs/RPI_DEPLOYMENT.md) for optional `systemd` auto-start, multi-Wi-Fi priority setup (room Wi-Fi + showcase phone hotspot), SSH tunneling, and troubleshooting.
