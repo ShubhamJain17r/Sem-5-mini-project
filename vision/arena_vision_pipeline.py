@@ -843,12 +843,12 @@ class ArenaVisionPipeline:
 
                 r, th = self.world_to_arm_polar(x_w, y_w, "xarm_1")
 
-                # For near-field square cubes (r < 195mm, top-down grip), align Motor 2 (wrist_roll)
-                # to the nearest flat cube face relative to arm heading (th).
-                # For far square cubes (r >= 195mm, cup-style angled grip), keep Motor 2 level at 500
-                # so wrist roll doesn't tilt one jaw downward into the table.
+                # Align Motor 2 (wrist_roll) to the nearest flat cube face relative to arm heading (th)
+                # for r < 270mm (steep approach, phi <= -48°), preventing diagonal corner pinches on
+                # off-axis cubes near the ArUco columns/rows.
+                # For very far shallow picks (r >= 270mm), keep Motor 2 level at 500.
                 if aspect < 1.25:
-                    if r < 195.0:
+                    if r < 270.0:
                         rel_ccw_deg = ((-yaw) - th + 45.0) % 90.0 - 45.0
                         # On mounted xArm Motor 2, increasing ticks (>500) rotates CW from overhead view
                         gripper_roll_tick = max(130, min(870, int(round(500.0 - rel_ccw_deg * (740.0 / 180.0)))))

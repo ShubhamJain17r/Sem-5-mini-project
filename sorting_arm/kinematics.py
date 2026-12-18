@@ -311,6 +311,16 @@ def solve_ik(
                 return alt_sol
 
     if not sol.success and compensate_sag:
+        # Preserve partial sag compensation at far reach instead of dropping all the way to 0
+        sag_delta = effective_r - r
+        for frac in (0.75, 0.5, 0.25):
+            partial_r = r + sag_delta * frac
+            partial_phi = compute_natural_pitch(partial_r, z) if phi is None else phi
+            partial_sol = _solve_ik_internal(
+                partial_r, theta, z, partial_phi, claw_tick, roll_tick, p, use_claw_tip
+            )
+            if partial_sol.success:
+                return partial_sol
         return solve_ik(
             r=r,
             theta=theta,

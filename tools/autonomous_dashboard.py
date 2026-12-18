@@ -658,6 +658,7 @@ class AutonomousSystemManager:
             return
 
         aruco_res = self.pipeline.detect_aruco_markers(frame)
+        self.pipeline.compute_camera_extrinsics(frame, precomputed_aruco=aruco_res)
         _, annotated, cubes = self.pipeline.process_frame(frame, draw_grid=True, precomputed_aruco=aruco_res)
         self.detected_cubes = cubes
         if annotated is not None:
@@ -759,7 +760,8 @@ class AutonomousSystemManager:
         pick_r = r + 1.5  # +1.5mm radial backlash/flex trim to prevent 1-2mm pick shortfall
         theta = target["theta_arm"]
         aspect_ratio = float(target.get("aspect_ratio", 1.0))
-        roll_tick = int(target["roll_tick"]) if (r < 195.0 or aspect_ratio >= 1.25) else 500
+        # Align claw jaws to cube face up to r < 270mm (or elongated blocks) to avoid diagonal corner pinches
+        roll_tick = int(target["roll_tick"]) if (r < 270.0 or aspect_ratio >= 1.25) else 500
         dest = target["dest_container"]
 
         self.logger.log("STAGE", f"Executing Sort for {color.upper()} Block at r={r:.1f}mm (pick_r={pick_r:.1f}mm), th={theta:+.1f}°")

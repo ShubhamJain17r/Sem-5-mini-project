@@ -284,7 +284,7 @@ def test_multiframe_consensus_error_correction():
 
 
 def test_square_cube_wrist_roll_alignment():
-    """Verify near square cubes (r < 195mm) align wrist roll and far cubes (r >= 195mm) stay at 500."""
+    """Verify square cubes (r < 270mm) align wrist roll and very far cubes (r >= 270mm) stay at 500."""
     pipeline = ArenaVisionPipeline(config_dir=os.path.join(repo_root, "config"))
     img = np.zeros((pipeline.rect_h, pipeline.rect_w, 3), dtype=np.uint8)
 
@@ -314,7 +314,7 @@ def test_square_cube_wrist_roll_alignment():
     assert cubes_side[0].r_mm < 195.0
     assert cubes_side[0].gripper_roll_tick > 530  # +th requires CW (>500) roll from overhead view
 
-    # 4. Far rotated square cube (u=300, v=350 -> y=100 -> r=275mm >= 195mm) stays at 500 (no roll)
+    # 4. Very far rotated square cube (u=300, v=350 -> y=100 -> r=274.75mm >= 270mm) stays at 500 (no roll)
     img_far = np.zeros((pipeline.rect_h, pipeline.rect_w, 3), dtype=np.uint8)
     pts_far = np.array([[262, 312], [338, 312], [338, 388], [262, 388]], dtype=np.float32)
     M_far = cv2.getRotationMatrix2D((300, 350), 25.0, 1.0)
@@ -322,7 +322,7 @@ def test_square_cube_wrist_roll_alignment():
     cv2.fillPoly(img_far, [pts_far_rot], (0, 255, 0))
     cubes_far = pipeline.detect_cubes(img_far)
     assert len(cubes_far) == 1
-    assert cubes_far[0].r_mm >= 195.0
+    assert cubes_far[0].r_mm >= 270.0
     assert cubes_far[0].gripper_roll_tick == 500
 
 
