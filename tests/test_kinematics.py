@@ -338,7 +338,7 @@ def test_lowered_pick_z_ik_envelope():
 def test_placement_slot_manager_non_overlapping():
     from sorting_arm.kinematics import PlacementSlotManager, get_compartment_target
 
-    mgr = PlacementSlotManager(grid_cols=2, grid_rows=2, spacing_mm=45.0)
+    mgr = PlacementSlotManager(grid_cols=2, grid_rows=2, spacing_mm=56.0)
     coords = []
     yaws = []
     for i in range(4):
@@ -359,7 +359,7 @@ def test_placement_slot_manager_non_overlapping():
 def test_rear_flip_slots_distinct_ik_ticks():
     from sorting_arm.kinematics import PlacementSlotManager, get_compartment_target
 
-    mgr = PlacementSlotManager(grid_cols=2, grid_rows=2, spacing_mm=45.0)
+    mgr = PlacementSlotManager(grid_cols=2, grid_rows=2, spacing_mm=56.0)
     for color in ("red", "green"):
         tick_tuples = set()
         for idx in range(4):

@@ -250,7 +250,7 @@ class AutonomousSystemManager:
         self.params: KinematicParameters = load_kinematic_parameters()
         self.pipeline = ArenaVisionPipeline(config_dir=os.path.join(repo_root, "config"))
         self.aligner = CameraAligner(config_dir=os.path.join(repo_root, "config"))
-        self.slot_manager = PlacementSlotManager(grid_cols=2, grid_rows=2, spacing_mm=45.0)
+        self.slot_manager = PlacementSlotManager(grid_cols=2, grid_rows=2, spacing_mm=56.0)
 
         # Hardware & Connection State
         self.camera_connected = False
@@ -756,12 +756,13 @@ class AutonomousSystemManager:
 
         color = target["color"]
         r = target["reach_r"]
+        pick_r = r + 1.5  # +1.5mm radial backlash/flex trim to prevent 1-2mm pick shortfall
         theta = target["theta_arm"]
         aspect_ratio = float(target.get("aspect_ratio", 1.0))
         roll_tick = int(target["roll_tick"]) if (r < 195.0 or aspect_ratio >= 1.25) else 500
         dest = target["dest_container"]
 
-        self.logger.log("STAGE", f"Executing Sort for {color.upper()} Block at r={r:.1f}mm, th={theta:+.1f}°")
+        self.logger.log("STAGE", f"Executing Sort for {color.upper()} Block at r={r:.1f}mm (pick_r={pick_r:.1f}mm), th={theta:+.1f}°")
 
         def dispatch(ticks: Dict[int, int], move_time_ms: int = 600):
             if not self.is_executing:
@@ -774,7 +775,7 @@ class AutonomousSystemManager:
         try:
             # Phase 1: Overhead Hover Standoff
             self.trajectory_step = "hover"
-            standoff_ik = solve_ik(r=r, theta=theta, z=80.0, roll_tick=roll_tick, params=self.params, compensate_sag=True)
+            standoff_ik = solve_ik(r=pick_r, theta=theta, z=80.0, roll_tick=roll_tick, params=self.params, compensate_sag=True)
             if not standoff_ik.success:
                 self.last_pick_error = f"Standoff IK failed: {standoff_ik.message}"
                 self.logger.log("ERROR", f"  {self.last_pick_error}")
@@ -789,7 +790,7 @@ class AutonomousSystemManager:
             base_pick_z = float(target.get("z_rel", float(target.get("world_z", self.cube_center_z_mm)) - 5.0))
             pick_z = max(14.0, base_pick_z - 1.5)
             self.trajectory_step = "plunge"
-            pick_ik = solve_ik(r=r, theta=theta, z=pick_z, roll_tick=roll_tick, params=self.params, compensate_sag=True)
+            pick_ik = solve_ik(r=pick_r, theta=theta, z=pick_z, roll_tick=roll_tick, params=self.params, compensate_sag=True)
             if not pick_ik.success:
                 self.last_pick_error = f"Pick IK failed: {pick_ik.message}"
                 self.logger.log("ERROR", f"  {self.last_pick_error}")
@@ -866,7 +867,7 @@ class AutonomousSystemManager:
                     reopen_ticks[1] = self.open_claw_tick
                     dispatch(reopen_ticks, 300)
 
-                    retry_ik = solve_ik(r=r, theta=theta, z=retry_z, roll_tick=roll_tick, params=self.params, compensate_sag=True)
+                    retry_ik = solve_ik(r=pick_r, theta=theta, z=retry_z, roll_tick=roll_tick, params=self.params, compensate_sag=True)
                     if retry_ik.success:
                         rticks = dict(retry_ik.ticks)
                         rticks[1] = self.open_claw_tick
@@ -883,7 +884,7 @@ class AutonomousSystemManager:
 
             # Phase 4: Vertical Extraction Lift
             self.trajectory_step = "lift"
-            lift_ik = solve_ik(r=r, theta=theta, z=90.0, roll_tick=roll_tick, params=self.params, compensate_sag=True)
+            lift_ik = solve_ik(r=pick_r, theta=theta, z=90.0, roll_tick=roll_tick, params=self.params, compensate_sag=True)
             if lift_ik.success:
                 ticks = dict(lift_ik.ticks)
                 ticks[1] = self.clamp_claw_tick
@@ -935,6 +936,10 @@ class AutonomousSystemManager:
                 f"({self.slot_manager.get_occupied_count(color)}/{self.slot_manager.capacity_per_color})."
             )
             dispatch(target_drop, 350)
+
+            # Clear container vertically via high rear-transit before returning home
+            transit_ticks[1] = self.open_claw_tick
+            dispatch(transit_ticks, 450)
 
             # Phase 7: Home Pose Reset
             self.trajectory_step = "home"

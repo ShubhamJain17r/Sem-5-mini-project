@@ -590,7 +590,7 @@ def world_to_arm_polar(
 class PlacementSlotManager:
     """Tracks non-overlapping placement slots per color container to prevent same-spot stacking."""
 
-    def __init__(self, grid_cols: int = 2, grid_rows: int = 2, spacing_mm: float = 45.0):
+    def __init__(self, grid_cols: int = 2, grid_rows: int = 2, spacing_mm: float = 56.0):
         self.grid_cols = max(1, grid_cols)
         self.grid_rows = max(1, grid_rows)
         self.spacing_mm = float(spacing_mm)
