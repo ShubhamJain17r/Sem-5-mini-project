@@ -60,11 +60,11 @@ Useful flags:
   ```
   Then open `http://localhost:8080`.
 
-### Continuous Auto-Watch Workflow (No Spacebar Needed)
-1. **Armed on Launch:** The fixed-stand camera continuously watches the arena in `IDLE`.
+### Continuous Auto-Watch Workflow (Alignment Gate + 5s Cycle)
+1. **Align & Confirm Camera First:** On launch, xArm auto-sorting is halted in `ALIGN_CAMERA` until the overhead camera sees all 4 ArUco markers (`M0–M3`), reaches `>= 85%` alignment, and holds steady for 3 frames. Follow the live **Camera Guidance** banner on the dashboard, then click **✅ Camera Aligned & Stable — Start Cycle** (if the stand is bumped later, xArm halts automatically until re-confirmed).
 2. **Place Objects & Step Back:** Detected Red/Green blocks appear immediately in **Golden Zone Targets**, starting a **5.0-second stability countdown** (any new object, shift `> 15 mm`, or hand motion resets the timer).
 3. **Face-First Zero-Roll Sort:** After 5.0s of stillness, the arm rotates upright (`Motor 6`) to directly face each object with `Motor 2` (`wrist_roll`) locked level at `500`, picks it, places it into the next non-overlapping 2×2 slot (`56 mm` spacing), returns to `Home Pose`, and resumes watching automatically.
-4. **Controls:** **⏸ Pause / ▶ Resume Auto-Sort**, **Home Pose**, **🔄 Reset Slots**, and **🛑 E-Stop** (halting motion immediately). Arm buttons are disabled automatically whenever the xArm USB is unplugged.
+4. **Controls:** **✅ Camera Aligned & Stable / 🔒 Camera Locked**, **⏸ Pause / ▶ Resume Auto-Sort**, **Home Pose**, **🔄 Reset Slots**, and **🛑 E-Stop** (halting motion immediately). Arm buttons are disabled automatically whenever the xArm USB is unplugged.
 
 ---
 

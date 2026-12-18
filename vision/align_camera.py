@@ -216,6 +216,9 @@ class CameraAligner:
         if not pitch_ok:
             pitch_dir = "FORWARD (TILT DOWN)" if pitch_ratio < 0.97 else "BACKWARD (TILT UP)"
             prompts.append(f"PITCH {pitch_dir}")
+        if not yaw_ok:
+            yaw_dir = "LEFT (TILT RIGHT)" if yaw_ratio < 0.97 else "RIGHT (TILT LEFT)"
+            prompts.append(f"YAW {yaw_dir}")
 
         if not prompts:
             prompts.append("PERFECTLY CENTERED & LEVELED")
@@ -268,7 +271,7 @@ class CameraAligner:
         # Status color: Green if aligned, Yellow if close, Red if misaligned
         if metrics["is_aligned"]:
             status_color = (0, 255, 0)
-            status_text = "STATUS: ALIGNED / LOCKED (Press [S] to Save)"
+            status_text = "STATUS: ALIGNED & CENTERED"
         elif metrics["is_close"]:
             status_color = (0, 255, 255)
             status_text = "STATUS: NEARLY ALIGNED (Fine Tune Stand)"
@@ -315,8 +318,7 @@ class CameraAligner:
             f"Offset: dX={metrics['delta_x_mm']:+.1f}mm ({metrics['delta_x_px']:+.0f}px), "
             f"dY={metrics['delta_y_mm']:+.1f}mm ({metrics['delta_y_px']:+.0f}px) | "
             f"Roll: {metrics['roll_deg']:+.1f}° | "
-            f"Pitch: {metrics['pitch_ratio']:.2f} | "
-            f"[S] Save | [Space] Freeze | [Q] Quit"
+            f"Pitch: {metrics['pitch_ratio']:.2f}"
         )
         cv2.putText(hud, info_str, (12, h - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (180, 190, 200), 1)
 

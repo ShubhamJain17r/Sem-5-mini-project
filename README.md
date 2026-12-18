@@ -2,7 +2,7 @@
 
 Lightweight, standalone Python controller and web dashboard for the **Hiwonder xArm 1S** and **fixed overhead USB webcam**, tuned for **Raspberry Pi 5 (4 GB RAM / 16 GB microSD)** headless operation.
 
-- **100% Hands-Free Auto-Watch & 5s Stability Loop:** Watches the arena continuously from your fixed stand; when Red/Green objects appear, it waits **5 seconds** of stillness (resetting on any new cube, shift, or hand motion), computes multi-frame median coordinates, and sorts Nearest-First automatically before resuming watch.
+- **Camera Alignment Safety Gate & 5s Auto-Watch Loop:** Halts xArm motion whenever the camera is unaligned or bumped, guides stand adjustments live in **Camera Align HUD**, and starts the **5-second stability + auto-sort cycle** once you click **✅ Camera Aligned & Stable — Start Cycle**. After each batch, it resumes watching continuously.
 - **Zero Wrist Gymnastics & Near-ArUco Accuracy:** `Motor 2` (`wrist_roll`) stays locked at `500`; the upright arm rotates `Motor 6` (`base_yaw`) to directly face each object first, with a `25 mm` padded homography warp and `0.55×` silhouette parallax correction for edge/corner accuracy.
 - **Non-Overlapping Container Placement:** 2×2 rear-flip IK slots (`56 mm` spacing) cycling cleanly across `1→2→3→4` per color container (`Red` & `Green`) with persistent counters and a **🔄 Reset Slots** button.
 - **RPi 5 Lightweight Design:** Single-pass ArUco detection, `10 FPS` MJPEG Camera Align HUD with JPEG caching, RAM-only processing (no SD card writes), `opencv-python-headless`, and strict hardware disconnection gating.

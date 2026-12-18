@@ -255,6 +255,19 @@
     .auto-state-banner.paused { border-color: #64748b; color: #cbd5e1; background: rgba(100, 116, 139, 0.15); }
     .auto-state-banner.error { border-color: #ef4444; color: #fecaca; background: rgba(239, 68, 68, 0.16); }
 
+    .alignment-guidance-box {
+      display: none;
+      padding: 8px 10px;
+      border-radius: 6px;
+      margin-bottom: 8px;
+      font-size: 11px;
+      font-family: var(--font-mono);
+      background: rgba(245, 158, 11, 0.12);
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      color: #fde68a;
+      line-height: 1.4;
+    }
+
     .camera-disconnected-overlay {
       position: absolute;
       inset: 0;
@@ -657,6 +670,8 @@
           INITIALIZING AUTO-WATCH...
         </div>
 
+        <div id="alignment-guidance-box" class="alignment-guidance-box"></div>
+
         <div id="webcam-warning-banner" class="webcam-notice">
           ⚠️ <b>Integrated Camera Active</b>: If using an overhead USB camera, select it from the Video Device dropdown above.
         </div>
@@ -697,6 +712,7 @@
           </div>
 
           <div style="display: flex; gap: 6px;">
+            <button id="btn-confirm-camera" class="btn-secondary btn-sm" onclick="onConfirmCameraClick()" disabled>📷 Camera Offline</button>
             <button class="btn-secondary btn-sm" onclick="triggerAction('check_hardware')">Re-Probe</button>
           </div>
         </div>
@@ -864,6 +880,12 @@
       }
     }
 
+    function onConfirmCameraClick() {
+      const btn = document.getElementById('btn-confirm-camera');
+      const action = (btn && btn.dataset.confirmed === '1') ? 'realign_camera' : 'confirm_camera';
+      triggerAction(action);
+    }
+
     // Generic Action Trigger
     function triggerAction(actionName) {
       fetch('/api/action', {
@@ -945,7 +967,7 @@
       const btnHome = document.getElementById('btn-home');
       const btnEstop = document.getElementById('btn-estop');
       if (btnToggle) {
-        btnToggle.disabled = !canMove;
+        btnToggle.disabled = !canMove || (!data.camera_confirmed && !data.is_estopped);
         if (data.auto_sort_enabled && !data.is_estopped) {
           btnToggle.innerText = '⏸ Pause Auto-Sort';
           btnToggle.className = 'btn-secondary';
@@ -956,6 +978,50 @@
       }
       if (btnHome) btnHome.disabled = !canMove;
       if (btnEstop) btnEstop.disabled = !canMove;
+
+      // 2b. Camera Alignment Confirm / Re-Align Button & Guidance Box
+      const btnConfirm = document.getElementById('btn-confirm-camera');
+      const guideBox = document.getElementById('alignment-guidance-box');
+      const camOk = Boolean(data.camera_connected);
+      const alignedLive = Boolean(data.camera_aligned_live);
+      const stableLive = Boolean(data.camera_stable_live);
+      const confirmed = Boolean(data.camera_confirmed);
+
+      if (btnConfirm) {
+        btnConfirm.dataset.confirmed = confirmed ? '1' : '0';
+        if (!camOk) {
+          btnConfirm.disabled = true;
+          btnConfirm.className = 'btn-secondary btn-sm';
+          btnConfirm.innerText = '📷 Camera Offline';
+        } else if (confirmed) {
+          btnConfirm.disabled = false;
+          btnConfirm.className = 'btn-secondary btn-sm';
+          btnConfirm.innerText = '🔒 Camera Locked (Re-Align)';
+        } else if (!alignedLive) {
+          btnConfirm.disabled = true;
+          btnConfirm.className = 'btn-secondary btn-sm';
+          btnConfirm.innerText = `⏳ Align Camera (${data.alignment_quality_pct || 0}% / ${data.min_alignment_pct || 85}%)`;
+        } else if (!stableLive) {
+          btnConfirm.disabled = true;
+          btnConfirm.className = 'btn-secondary btn-sm';
+          btnConfirm.innerText = `⏳ Stabilizing (${data.stability_frames || 0}/${data.min_stable_frames || 3})...`;
+        } else {
+          btnConfirm.disabled = false;
+          btnConfirm.className = 'btn-success btn-sm';
+          btnConfirm.innerText = '✅ Camera Aligned & Stable — Start Cycle';
+        }
+      }
+
+      if (guideBox) {
+        const lines = data.alignment_guidance || [];
+        if (camOk && !confirmed && lines.length > 0) {
+          guideBox.style.display = 'block';
+          guideBox.innerText = `🧭 CAMERA GUIDANCE: ${lines.join(' | ')}`;
+        } else {
+          guideBox.style.display = 'none';
+          guideBox.innerText = '';
+        }
+      }
 
       // 3. Mode / Auto-State Badge & Banner
       const bMode = document.getElementById('badge-mode');
@@ -970,6 +1036,9 @@
       } else if (state === 'ESTOP') {
         bMode.className = 'status-badge disconnected';
         tMode.innerText = 'Mode: E-STOPPED';
+      } else if (!confirmed && camOk) {
+        bMode.className = 'status-badge warning';
+        tMode.innerText = 'Mode: Align Camera';
       } else if (state === 'PAUSED') {
         bMode.className = 'status-badge warning';
         tMode.innerText = 'Mode: Paused';
@@ -982,9 +1051,17 @@
         if (state === 'ESTOP' || data.is_estopped) {
           banner.className = 'auto-state-banner error';
           banner.innerText = '🛑 EMERGENCY STOPPED — Click "Resume Auto-Sort" or "Home Pose" to recover.';
-        } else if (!data.camera_connected || state === 'NO_CAMERA') {
+        } else if (!camOk || state === 'NO_CAMERA') {
           banner.className = 'auto-state-banner error';
-          banner.innerText = '📷 NO CAMERA — Connect USB webcam to begin watching arena.';
+          banner.innerText = '📷 NO CAMERA — Connect USB webcam to begin.';
+        } else if (!confirmed || state === 'ALIGN_CAMERA') {
+          if (alignedLive && stableLive) {
+            banner.className = 'auto-state-banner countdown';
+            banner.innerText = `🎯 CAMERA ALIGNED (${data.alignment_quality_pct}%) & STABLE — Click "✅ Camera Aligned & Stable — Start Cycle" below!`;
+          } else {
+            banner.className = 'auto-state-banner error';
+            banner.innerText = '📐 CAMERA NOT ALIGNED — xArm auto-sort halted. Follow guidance below to align & stabilize.';
+          }
         } else if (state === 'WAITING_FOR_XARM') {
           banner.className = 'auto-state-banner error';
           banner.innerText = `⚠️ DETECTED ${qLen} OBJECT(S) — Waiting for xArm USB connection...`;
@@ -1076,7 +1153,10 @@
       }
 
       const prompts = (data.align_prompts || []).join(' | ');
-      if (data.all_markers_locked) {
+      if (!data.camera_confirmed) {
+        sEl.style.color = (data.camera_aligned_live && data.camera_stable_live) ? 'var(--accent-green)' : 'var(--accent-amber)';
+        sEl.innerText = (data.alignment_guidance || []).join(' | ') || 'Align camera stand over all 4 ArUco markers.';
+      } else if (data.all_markers_locked) {
         sEl.style.color = (qPct >= 90) ? 'var(--accent-green)' : 'var(--accent-amber)';
         sEl.innerText = `Stand locked at ${qPct}% (${prompts || 'Ready'}) — continuous auto-watch active.`;
       } else {

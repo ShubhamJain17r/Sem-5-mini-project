@@ -241,6 +241,8 @@ class AutonomousSystemManager:
         dry_run: bool = False,
         fps: float = 10.0,
         debounce_sec: float = 5.0,
+        min_stable_frames: int = 3,
+        min_alignment_pct: int = 85,
         start_threads: bool = True,
     ):
         self.camera_idx = camera_idx
@@ -249,6 +251,8 @@ class AutonomousSystemManager:
         self.target_fps = max(1.0, min(30.0, float(fps)))
         self.frame_interval_sec = 1.0 / self.target_fps
         self.debounce_sec = float(debounce_sec)
+        self.min_stable_frames: int = max(1, int(min_stable_frames))
+        self.min_alignment_pct: int = int(min_alignment_pct)
         self.logger = LogManager()
 
         # Hardware handles
@@ -288,13 +292,21 @@ class AutonomousSystemManager:
             os.path.join(repo_root, "config", "xarm_hardware.yaml")
         )
 
-        # Optical Guidance & Extrinsics
+        # Optical Guidance & Extrinsics + Alignment/Stability Gate
         self.aruco_reports: Dict[int, Any] = {}
         self.all_markers_locked = False
         self.camera_height_mm: Optional[float] = None
         self.depression_angle_deg: Optional[float] = None
         self.distance_to_center_mm: Optional[float] = None
         self._has_valid_homography: bool = False
+        self.camera_aligned_live: bool = False
+        self.camera_stable_live: bool = False
+        self.camera_confirmed: bool = False
+        self.stability_frames_count: int = 0
+        self._recent_marker_history: List[Dict[int, Tuple[float, float]]] = []
+        self._confirmed_marker_centers: Optional[Dict[int, Tuple[float, float]]] = None
+        self._misaligned_since: Optional[float] = None
+        self.alignment_guidance: List[str] = ["Connect overhead USB camera and bring all 4 ArUco markers (M0-M3) into view."]
 
         # Continuous Auto-Watch & 5s Debounce State
         self.auto_sort_enabled: bool = True
@@ -398,6 +410,171 @@ class AutonomousSystemManager:
     # -------------------------------------------------------------------------
     # Continuous Auto-Watch & 5-Second Debounce Loop
     # -------------------------------------------------------------------------
+    def _evaluate_alignment_and_stability(
+        self,
+        align_centers: Dict[int, Tuple[float, float]],
+        align_metrics: Dict[str, Any],
+    ) -> None:
+        """Evaluates 4-marker alignment quality, directional guidance, and frame-to-frame stability."""
+        role_names = {
+            0: "M0 (Top-Left)",
+            1: "M1 (Top-Right)",
+            2: "M2 (Bottom-Left)",
+            3: "M3 (Bottom-Right)",
+        }
+
+        if not align_metrics.get("detected"):
+            missing = align_metrics.get("missing_markers", [0, 1, 2, 3])
+            missing_labels = ", ".join(role_names.get(m, f"M{m}") for m in missing)
+            self.align_prompts = [f"MISSING ARUCO: {', '.join(f'M{m}' for m in missing)}"] if missing else []
+            self.alignment_quality_pct = len(align_centers) * 18
+            self.camera_aligned_live = False
+            self._recent_marker_history.clear()
+            self.stability_frames_count = 0
+            self.camera_stable_live = False
+            self.alignment_guidance = [f"Bring missing marker(s) into camera view: {missing_labels}."]
+            return
+
+        self.align_prompts = list(align_metrics.get("prompts", []))
+        if align_metrics.get("is_aligned"):
+            self.alignment_quality_pct = 98
+        elif align_metrics.get("is_close"):
+            self.alignment_quality_pct = 93
+        else:
+            d_err = math.hypot(align_metrics.get("delta_x_mm", 0.0), align_metrics.get("delta_y_mm", 0.0))
+            self.alignment_quality_pct = max(65, min(91, int(round(92 - d_err * 0.4))))
+
+        roll_ok = abs(float(align_metrics.get("roll_deg", 0.0))) <= 8.0
+        pitch_ok = 0.80 <= float(align_metrics.get("pitch_ratio", 1.0)) <= 1.25
+        yaw_ok = 0.80 <= float(align_metrics.get("yaw_ratio", 1.0)) <= 1.25
+        self.camera_aligned_live = (
+            self.alignment_quality_pct >= self.min_alignment_pct
+            and roll_ok
+            and pitch_ok
+            and yaw_ok
+        )
+
+        if not self.camera_aligned_live:
+            self._recent_marker_history.clear()
+            self.stability_frames_count = 0
+            self.camera_stable_live = False
+        else:
+            max_jitter = max(
+                (
+                    math.hypot(prev[m][0] - align_centers[m][0], prev[m][1] - align_centers[m][1])
+                    for prev in self._recent_marker_history
+                    for m in (0, 1, 2, 3)
+                ),
+                default=0.0,
+            )
+            if max_jitter > 4.0:
+                self._recent_marker_history = [dict(align_centers)]
+            else:
+                self._recent_marker_history.append(dict(align_centers))
+                if len(self._recent_marker_history) > self.min_stable_frames:
+                    self._recent_marker_history.pop(0)
+            self.stability_frames_count = len(self._recent_marker_history)
+            self.camera_stable_live = self.stability_frames_count >= self.min_stable_frames
+
+        prompts_clean = [p for p in self.align_prompts if "PERFECTLY" not in p]
+        if not self.camera_aligned_live:
+            if not prompts_clean:
+                prompts_clean = [
+                    f"Adjust camera stand until alignment reaches at least {self.min_alignment_pct}% "
+                    f"(currently {self.alignment_quality_pct}%)."
+                ]
+            self.alignment_guidance = prompts_clean
+        elif not self.camera_stable_live:
+            self.alignment_guidance = [
+                f"Alignment good ({self.alignment_quality_pct}%) — hold camera stand steady "
+                f"({self.stability_frames_count}/{self.min_stable_frames})..."
+            ]
+        elif not self.camera_confirmed:
+            self.alignment_guidance = [
+                f"Camera aligned ({self.alignment_quality_pct}%) & stable — press "
+                "'Confirm Camera Aligned & Stable' to enable xArm."
+            ]
+        else:
+            self.alignment_guidance = [f"Camera locked at {self.alignment_quality_pct}% — continuous auto-watch active."]
+
+    def _halt_for_camera_misalignment(self, reason: str) -> None:
+        """Immediately halts xArm motion and unlocks confirmation when camera alignment drifts or is lost."""
+        self.camera_confirmed = False
+        self._confirmed_marker_centers = None
+        self._misaligned_since = None
+        self._recent_marker_history.clear()
+        self.stability_frames_count = 0
+        self.camera_stable_live = False
+        self.countdown_deadline = None
+        self._consensus_buffer.clear()
+        self._tracked_positions = []
+        self.target_queue = []
+
+        if self.is_executing:
+            self.is_executing = False
+            self._abort_event.set()
+            if not self.dry_run and self.driver and self.driver.is_connected:
+                try:
+                    self.driver.emergency_stop()
+                except Exception:
+                    pass
+            self.logger.log(
+                "ERROR",
+                f"CAMERA MISALIGNED ({reason}) — Halting xArm motion immediately! Re-align camera & confirm."
+            )
+        else:
+            self.logger.log(
+                "WARN",
+                f"Camera alignment lost ({reason}) — auto-sort halted until camera is re-aligned & confirmed."
+            )
+
+        if not self.is_estopped:
+            self.auto_state = "ALIGN_CAMERA"
+
+    def _check_confirmed_alignment_drift(
+        self,
+        align_centers: Dict[int, Tuple[float, float]],
+        now: float,
+    ) -> bool:
+        """Returns True if confirmed camera alignment drifted or dropped and halted the arm."""
+        if not self.camera_confirmed:
+            return False
+
+        shifts = [
+            math.hypot(pt[0] - self._confirmed_marker_centers[m][0], pt[1] - self._confirmed_marker_centers[m][1])
+            for m, pt in align_centers.items()
+            if self._confirmed_marker_centers and m in self._confirmed_marker_centers
+        ]
+        if any(s > 15.0 for s in shifts):
+            self._halt_for_camera_misalignment(f"camera shifted {max(shifts):.0f}px")
+            return True
+
+        if self.is_executing:
+            if len(align_centers) == 0:
+                if self._misaligned_since is None:
+                    self._misaligned_since = now
+                elif (now - self._misaligned_since) >= 1.5:
+                    self._halt_for_camera_misalignment("all ArUco markers lost during motion")
+                    return True
+            else:
+                self._misaligned_since = None
+            return False
+
+        if len(align_centers) < 2:
+            self._halt_for_camera_misalignment("fewer than 2 ArUco markers visible")
+            return True
+
+        if not self.camera_aligned_live:
+            if self._misaligned_since is None:
+                self._misaligned_since = now
+            elif (now - self._misaligned_since) >= 2.0:
+                self._halt_for_camera_misalignment("camera out of alignment >2s")
+                return True
+        else:
+            self._misaligned_since = None
+
+        return False
+
     def _render_hud_frame(
         self,
         frame: np.ndarray,
@@ -405,30 +582,29 @@ class AutonomousSystemManager:
         ids: Any,
         cubes: Optional[List[DetectedCube]] = None,
         now: Optional[float] = None,
+        align_centers: Optional[Dict[int, Tuple[float, float]]] = None,
+        align_metrics: Optional[Dict[str, Any]] = None,
     ) -> None:
         now = time.time() if now is None else now
-        align_centers = self.aligner.centers_from_aruco(corners, ids)
-        align_metrics = self.aligner.compute_metrics(frame.shape, align_centers)
+        if align_centers is None:
+            align_centers = self.aligner.centers_from_aruco(corners, ids)
+        if align_metrics is None:
+            align_metrics = self.aligner.compute_metrics(frame.shape, align_centers)
         hud_img = self.aligner.render_hud(frame, align_metrics, align_centers)
 
-        if align_metrics.get("detected"):
-            self.align_prompts = list(align_metrics.get("prompts", []))
-            if align_metrics.get("is_aligned"):
-                self.alignment_quality_pct = 98
-            elif align_metrics.get("is_close"):
-                self.alignment_quality_pct = 93
-            else:
-                d_err = math.hypot(align_metrics.get("delta_x_mm", 0.0), align_metrics.get("delta_y_mm", 0.0))
-                self.alignment_quality_pct = max(65, min(91, int(round(92 - d_err * 0.4))))
-        else:
-            missing = align_metrics.get("missing_markers", [0, 1, 2, 3])
-            missing_str = ", ".join(f"M{m}" for m in missing)
-            self.align_prompts = [f"MISSING ARUCO: {missing_str}"] if missing else []
-            self.alignment_quality_pct = len(align_centers) * 18
-
-        # Draw subtle live status pill on the Camera Align HUD
+        # Draw live status pill on the Camera Align HUD
         h, w = hud_img.shape[:2]
-        if self.auto_state == "COUNTDOWN" and self.countdown_deadline is not None:
+        if self.auto_state == "ALIGN_CAMERA" or not self.camera_confirmed:
+            if self.camera_aligned_live and self.camera_stable_live:
+                banner_txt = "ALIGNED & STABLE - CLICK CONFIRM ON DASHBOARD"
+                banner_col = (16, 185, 129)
+            elif self.camera_aligned_live:
+                banner_txt = f"STABILIZING CAMERA STAND ({self.stability_frames_count}/{self.min_stable_frames})..."
+                banner_col = (245, 158, 11)
+            else:
+                banner_txt = "CAMERA UNALIGNED - XARM HALTED"
+                banner_col = (239, 68, 68)
+        elif self.auto_state == "COUNTDOWN" and self.countdown_deadline is not None:
             rem = max(0.0, self.countdown_deadline - now)
             banner_txt = f"DETECTED {len(cubes or [])} OBJ | AUTO-PICK IN {rem:.1f}s"
             banner_col = (245, 158, 11)
@@ -452,7 +628,7 @@ class AutonomousSystemManager:
         cv2.rectangle(hud_img, (10, h - 38), (w - 10, h - 8), (banner_col[2], banner_col[1], banner_col[0]), 1)
         cv2.putText(
             hud_img, banner_txt, (20, h - 18),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.55, (banner_col[2], banner_col[1], banner_col[0]), 2, cv2.LINE_AA
+            cv2.FONT_HERSHEY_SIMPLEX, 0.52, (banner_col[2], banner_col[1], banner_col[0]), 2, cv2.LINE_AA
         )
 
         with self.frame_lock:
@@ -466,27 +642,39 @@ class AutonomousSystemManager:
         render_hud: bool = False,
     ) -> None:
         """
-        Processes one camera frame through the continuous auto-watch + 5s debounce state machine.
+        Processes one camera frame through alignment/stability gating and the 5s debounce state machine.
         Exposed cleanly for deterministic unit testing without camera hardware.
         """
         now = time.time() if now is None else float(now)
         with self.frame_lock:
             self.latest_frame = frame
 
-        if self.is_executing:
-            self.auto_state = "SORTING"
-            if render_hud:
-                aruco_res = self.pipeline.detect_aruco_markers(frame)
-                self._render_hud_frame(frame, aruco_res[0], aruco_res[1], self.detected_cubes, now=now)
-            return
-
-        # Single-pass ArUco detection shared across marker check, extrinsics, warp, and HUD
+        # Single-pass ArUco detection shared across alignment gate, extrinsics, warp, and HUD
         aruco_res = self.pipeline.detect_aruco_markers(frame)
         corners, ids = aruco_res
         marker_status = self.pipeline.verify_aruco_markers(frame, precomputed_aruco=aruco_res)
         self.aruco_reports = marker_status.get("reports", {})
         all_4 = bool(marker_status.get("all_detected", False))
         self.all_markers_locked = all_4
+
+        align_centers = self.aligner.centers_from_aruco(corners, ids)
+        align_metrics = self.aligner.compute_metrics(frame.shape, align_centers)
+        self._evaluate_alignment_and_stability(align_centers, align_metrics)
+
+        if self._check_confirmed_alignment_drift(align_centers, now):
+            if render_hud:
+                self._render_hud_frame(
+                    frame, corners, ids, [], now=now, align_centers=align_centers, align_metrics=align_metrics
+                )
+            return
+
+        if self.is_executing:
+            self.auto_state = "SORTING"
+            if render_hud:
+                self._render_hud_frame(
+                    frame, corners, ids, self.detected_cubes, now=now, align_centers=align_centers, align_metrics=align_metrics
+                )
+            return
 
         # Fixed-stand homography resilience: update when 4/4 visible, reuse cached H if briefly occluded
         if all_4:
@@ -498,6 +686,20 @@ class AutonomousSystemManager:
                 self.distance_to_center_mm = float(extrinsics.get("distance_to_arena_center_mm", 0.0))
         elif self._has_valid_homography and self.pipeline.H_matrix is not None:
             self.pipeline.lock_homography(True)
+
+        # Gate capture & 5-second auto-sort cycle until camera is aligned, stable, and user-confirmed
+        if not self.camera_confirmed:
+            self.countdown_deadline = None
+            self._consensus_buffer.clear()
+            self._tracked_positions = []
+            self.target_queue = []
+            self.detected_cubes = []
+            self.auto_state = "ESTOP" if self.is_estopped else "ALIGN_CAMERA"
+            if render_hud:
+                self._render_hud_frame(
+                    frame, corners, ids, [], now=now, align_centers=align_centers, align_metrics=align_metrics
+                )
+            return
 
         warped, _, raw_cubes = self.pipeline.process_frame(
             frame, draw_grid=False, precomputed_aruco=aruco_res, annotate=False
@@ -609,7 +811,9 @@ class AutonomousSystemManager:
                     self.auto_state = "COUNTDOWN"
 
         if render_hud:
-            self._render_hud_frame(frame, corners, ids, valid_cubes, now=now)
+            self._render_hud_frame(
+                frame, corners, ids, valid_cubes, now=now, align_centers=align_centers, align_metrics=align_metrics
+            )
 
     def _background_video_loop(self):
         """Continuously watches the arena from the fixed stand and renders HUD when viewed."""
@@ -618,6 +822,12 @@ class AutonomousSystemManager:
                 self._open_camera()
                 if self.cap is None or not self.cap.isOpened():
                     self.camera_connected = False
+                    if self.camera_confirmed:
+                        self._halt_for_camera_misalignment("camera disconnected")
+                    self.camera_aligned_live = False
+                    self.camera_stable_live = False
+                    self.stability_frames_count = 0
+                    self._recent_marker_history.clear()
                     if not self.is_executing:
                         self.auto_state = "NO_CAMERA"
                         self.target_queue = []
@@ -631,6 +841,12 @@ class AutonomousSystemManager:
             ret, frame = self.cap.read()
             if not ret or frame is None:
                 self.camera_connected = False
+                if self.camera_confirmed:
+                    self._halt_for_camera_misalignment("camera signal lost")
+                self.camera_aligned_live = False
+                self.camera_stable_live = False
+                self.stability_frames_count = 0
+                self._recent_marker_history.clear()
                 if not self.is_executing:
                     self.auto_state = "NO_CAMERA"
                     self.target_queue = []
@@ -710,6 +926,14 @@ class AutonomousSystemManager:
             self._consensus_buffer.clear()
             self._tracked_positions = []
             self.countdown_deadline = None
+            self.camera_confirmed = False
+            self.camera_aligned_live = False
+            self.camera_stable_live = False
+            self.stability_frames_count = 0
+            self._recent_marker_history.clear()
+            self._confirmed_marker_centers = None
+            self._misaligned_since = None
+            self._has_valid_homography = False
 
         self._open_camera()
         self.logger.log("INFO", f"Camera switched to index {new_idx} (/dev/video{new_idx})")
@@ -816,7 +1040,7 @@ class AutonomousSystemManager:
 
     def start_auto_batch(self, targets: List[Dict[str, Any]]) -> bool:
         """Starts background execution of stabilized consensus targets."""
-        if self.is_executing or not self.can_move_arm or self.is_estopped or not targets:
+        if self.is_executing or not self.can_move_arm or not self.camera_confirmed or self.is_estopped or not targets:
             return False
         self.is_executing = True
         self.auto_state = "SORTING"
@@ -1117,6 +1341,70 @@ class AutonomousSystemManager:
                 self.is_executing = False
                 self.active_target = None
 
+    def confirm_camera_alignment(self) -> Tuple[bool, str]:
+        """Locks aligned & stable camera view so the capture + 5s auto-sort cycle can run."""
+        if not self.can_use_camera:
+            msg = "Cannot confirm: camera is disconnected."
+            self.logger.log("WARN", msg)
+            return False, msg
+        if not self.camera_aligned_live:
+            guide = "; ".join(self.alignment_guidance) or "Adjust camera stand."
+            msg = f"Camera is not aligned yet ({self.alignment_quality_pct}% < {self.min_alignment_pct}%). {guide}"
+            self.logger.log("WARN", msg)
+            return False, msg
+        if not self.camera_stable_live or not self._recent_marker_history:
+            msg = (
+                f"Camera is not stable yet ({self.stability_frames_count}/{self.min_stable_frames} steady frames) "
+                "— hold stand still."
+            )
+            self.logger.log("WARN", msg)
+            return False, msg
+
+        self._confirmed_marker_centers = dict(self._recent_marker_history[-1])
+        with self.frame_lock:
+            latest = self.latest_frame.copy() if self.latest_frame is not None else None
+        if latest is not None:
+            self.pipeline.lock_homography(False)
+            ar = self.pipeline.detect_aruco_markers(latest)
+            undist_ar = self.pipeline._undistort_aruco_corners(latest.shape, ar)
+            self.pipeline.calibrate_homography(
+                self.pipeline.undistort(latest), force_update=True, precomputed_aruco=undist_ar
+            )
+            self.pipeline.compute_camera_extrinsics(latest, precomputed_aruco=ar)
+            if self.pipeline.H_matrix is not None:
+                self._has_valid_homography = True
+
+        self.camera_confirmed = True
+        self._misaligned_since = None
+        self.countdown_deadline = None
+        self._prev_arena_gray = None
+        if self.is_estopped:
+            self.auto_state = "ESTOP"
+        elif not self.auto_sort_enabled:
+            self.auto_state = "PAUSED"
+        else:
+            self.auto_state = "IDLE"
+        msg = f"Camera aligned ({self.alignment_quality_pct}%) & locked — 5s auto-sort cycle active!"
+        self.logger.log("SUCCESS", msg)
+        return True, msg
+
+    def unlock_camera_alignment(self) -> Tuple[bool, str]:
+        """Unlocks camera for stand re-alignment and halts xArm auto-sorting."""
+        if self.is_executing:
+            self._abort_event.set()
+            self.is_executing = False
+        self.camera_confirmed = False
+        self._confirmed_marker_centers = None
+        self.countdown_deadline = None
+        self._consensus_buffer.clear()
+        self._tracked_positions = []
+        self.target_queue = []
+        if not self.is_estopped:
+            self.auto_state = "ALIGN_CAMERA" if self.can_use_camera else "NO_CAMERA"
+        msg = "Camera unlocked for re-alignment — xArm auto-sort halted."
+        self.logger.log("INFO", msg)
+        return True, msg
+
     def toggle_auto_sort(self, enable: Optional[bool] = None) -> Tuple[bool, str]:
         """Pauses or resumes continuous auto-sorting (also clears E-Stop state on resume)."""
         want = (not self.auto_sort_enabled or self.is_estopped) if enable is None else bool(enable)
@@ -1133,8 +1421,13 @@ class AutonomousSystemManager:
             self.auto_sort_enabled = True
             self.countdown_deadline = None
             self.trajectory_step = "idle"
-            self.auto_state = "IDLE" if self.can_use_camera else "NO_CAMERA"
-            msg = "Auto-Sort ARMED — watching arena for objects."
+            if not self.can_use_camera:
+                self.auto_state = "NO_CAMERA"
+            elif not self.camera_confirmed:
+                self.auto_state = "ALIGN_CAMERA"
+            else:
+                self.auto_state = "IDLE"
+            msg = "Auto-Sort ARMED — watching arena for objects." if self.camera_confirmed else "Auto-Sort ARMED — align & confirm camera to begin sorting."
             self.logger.log("SUCCESS", msg)
             return True, msg
 
@@ -1194,7 +1487,12 @@ class AutonomousSystemManager:
             self.driver.set_servo_positions(home_ticks, duration_ms=750)
         self.trajectory_step = "idle"
         if not self.is_executing:
-            self.auto_state = "IDLE" if self.auto_sort_enabled else "PAUSED"
+            if not self.can_use_camera:
+                self.auto_state = "NO_CAMERA"
+            elif not self.camera_confirmed:
+                self.auto_state = "ALIGN_CAMERA"
+            else:
+                self.auto_state = "IDLE" if self.auto_sort_enabled else "PAUSED"
         msg = "Moved arm to Home Pose."
         self.logger.log("INFO", msg)
         return True, msg
@@ -1279,6 +1577,13 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                 "batch_total": MANAGER.batch_total if MANAGER else 0,
                 "alignment_quality_pct": MANAGER.alignment_quality_pct if MANAGER else 0,
                 "align_prompts": MANAGER.align_prompts if MANAGER else [],
+                "camera_aligned_live": MANAGER.camera_aligned_live if MANAGER else False,
+                "camera_stable_live": MANAGER.camera_stable_live if MANAGER else False,
+                "camera_confirmed": MANAGER.camera_confirmed if MANAGER else False,
+                "stability_frames": MANAGER.stability_frames_count if MANAGER else 0,
+                "min_stable_frames": MANAGER.min_stable_frames if MANAGER else 3,
+                "min_alignment_pct": MANAGER.min_alignment_pct if MANAGER else 85,
+                "alignment_guidance": MANAGER.alignment_guidance if MANAGER else [],
                 "clamp_claw_tick": MANAGER.clamp_claw_tick if MANAGER else 750,
                 "cube_center_z_mm": MANAGER.cube_center_z_mm if MANAGER else 22.5,
                 "all_markers_locked": MANAGER.all_markers_locked if MANAGER else False,
@@ -1320,6 +1625,12 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                     res = {"success": ok, "message": msg}
                 elif action == "resume_auto_sort":
                     ok, msg = MANAGER.toggle_auto_sort(enable=True)
+                    res = {"success": ok, "message": msg}
+                elif action == "confirm_camera":
+                    ok, msg = MANAGER.confirm_camera_alignment()
+                    res = {"success": ok, "message": msg}
+                elif action == "realign_camera":
+                    ok, msg = MANAGER.unlock_camera_alignment()
                     res = {"success": ok, "message": msg}
                 elif action == "reset_slots":
                     MANAGER.reset_slots()

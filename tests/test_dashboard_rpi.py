@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for RPi 5 auto-watch dashboard, 5s debounce, immediate E-Stop, hardware gating, and HTTP endpoints."""
+"""Tests for RPi 5 auto-watch dashboard, camera alignment interlock, 5s debounce, E-Stop, and HTTP endpoints."""
 
 from http.server import ThreadingHTTPServer
 import json
@@ -23,15 +23,15 @@ from vision.align_camera import CameraAligner
 from vision.arena_vision_pipeline import ArenaVisionPipeline
 
 
-def _make_synthetic_arena_frame(cubes: list) -> np.ndarray:
+def _make_synthetic_arena_frame(cubes: list, shift_px: tuple = (0, 0)) -> np.ndarray:
     """Create a 640x480 overhead arena frame with 4 ArUco markers and optional colored cubes (world coords)."""
     frame = np.full((480, 640, 3), 235, dtype=np.uint8)
     aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+    sx, sy = shift_px
 
     def world_to_img(xw, yw):
-        # Map x in [25..325] -> [120..520], y in [275..25] -> [80..400]
-        u = 120.0 + ((xw - 25.0) / 300.0) * 400.0
-        v = 80.0 + ((275.0 - yw) / 250.0) * 320.0
+        u = 120.0 + ((xw - 25.0) / 300.0) * 400.0 + sx
+        v = 80.0 + ((275.0 - yw) / 250.0) * 320.0 + sy
         return u, v
 
     marker_centers = {0: (25.0, 275.0), 1: (325.0, 275.0), 2: (25.0, 25.0), 3: (325.0, 25.0)}
@@ -97,6 +97,23 @@ def test_continuous_5s_debounce_and_reset():
     one_cube_frame = _make_synthetic_arena_frame([("red", 150.0, 200.0)])
     two_cube_frame = _make_synthetic_arena_frame([("red", 150.0, 200.0), ("green", 220.0, 180.0)])
 
+    # 0. Stabilize camera on 3 steady aligned frames, and verify gate blocks 5s cycle until confirmed
+    for t_s in (97.0, 98.0, 99.0):
+        mgr.process_auto_watch_frame(empty_frame, now=t_s)
+    assert mgr.auto_state == "ALIGN_CAMERA"
+    assert mgr.camera_aligned_live is True
+    assert mgr.camera_stable_live is True
+    assert mgr.camera_confirmed is False
+
+    mgr.process_auto_watch_frame(one_cube_frame, now=99.5)
+    assert mgr.auto_state == "ALIGN_CAMERA"
+    assert mgr.countdown_deadline is None
+    assert len(launched_batches) == 0
+
+    ok, _ = mgr.confirm_camera_alignment()
+    assert ok is True
+    assert mgr.camera_confirmed is True
+
     # 1. Empty arena -> IDLE
     mgr.process_auto_watch_frame(empty_frame, now=100.0)
     assert mgr.auto_state == "IDLE"
@@ -128,6 +145,54 @@ def test_continuous_5s_debounce_and_reset():
     assert len(launched_batches) == 1
     assert len(launched_batches[0]) == 2
     assert all(item["roll_tick"] == 500 for item in launched_batches[0])
+
+
+def test_camera_alignment_gate_guidance_and_mid_pick_halt():
+    mgr = dash.AutonomousSystemManager(dry_run=True, start_threads=False)
+    mgr.camera_connected = True
+    mgr.pipeline.has_calibration = False
+
+    # 1. Unaligned / missing markers -> halts cycle & provides actionable guidance
+    blank = np.zeros((480, 640, 3), dtype=np.uint8)
+    mgr.process_auto_watch_frame(blank, now=10.0)
+    assert mgr.auto_state == "ALIGN_CAMERA"
+    assert mgr.camera_aligned_live is False
+    assert any("missing" in g.lower() for g in mgr.alignment_guidance)
+    ok, _ = mgr.confirm_camera_alignment()
+    assert ok is False
+
+    # 2. Align & stabilize on 3 steady frames -> confirm succeeds
+    aligned_frame = _make_synthetic_arena_frame([])
+    for t_s in (20.0, 21.0, 22.0):
+        mgr.process_auto_watch_frame(aligned_frame, now=t_s)
+    ok, _ = mgr.confirm_camera_alignment()
+    assert ok is True
+    assert mgr.camera_confirmed is True
+
+    # 3. Simulate camera stand bumped (+30px shift) mid-pick -> xArm halts immediately!
+    target_red = {
+        "color": "red",
+        "world_x": 150.0,
+        "world_y": 200.0,
+        "world_z": 22.5,
+        "z_rel": 17.5,
+        "reach_r": 176.8,
+        "theta_arm": -25.0,
+        "roll_tick": 500,
+        "aspect_ratio": 1.0,
+        "dest_container": "red",
+    }
+    t = threading.Thread(target=mgr.execute_pick_target, args=(target_red,), daemon=True)
+    t.start()
+    time.sleep(0.15)
+    bumped_frame = _make_synthetic_arena_frame([], shift_px=(30, 0))
+    mgr.process_auto_watch_frame(bumped_frame, now=300.0)
+    t.join(timeout=0.6)
+
+    assert not t.is_alive(), "xArm trajectory did not halt immediately on camera misalignment"
+    assert mgr.camera_confirmed is False
+    assert mgr.auto_state == "ALIGN_CAMERA"
+    assert mgr.slot_manager.get_occupied_count("red") == 0
 
 
 def test_immediate_estop_aborts_mid_pick():
@@ -173,6 +238,12 @@ def test_hardware_disconnection_gating():
     assert "disconnected" in msg.lower()
     assert not any("Moved arm to Home Pose." in e["msg"] for e in mgr.logger.get_logs())
 
+    empty_frame = _make_synthetic_arena_frame([])
+    for t_s in (195.0, 196.0, 197.0):
+        mgr.process_auto_watch_frame(empty_frame, now=t_s)
+    ok_cam, _ = mgr.confirm_camera_alignment()
+    assert ok_cam is True
+
     frame = _make_synthetic_arena_frame([("red", 150.0, 200.0)])
     mgr.process_auto_watch_frame(frame, now=200.0)
     assert mgr.auto_state == "WAITING_FOR_XARM"
@@ -191,11 +262,12 @@ def test_dashboard_http_endpoints():
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     try:
-        # 1. GET / -> Camera Align HUD only, no Rectified Grid or Capture Frame / Sort Now
+        # 1. GET / -> Camera Align HUD + confirm button, no Rectified Grid or Capture Frame / Sort Now
         with opener.open(f"http://127.0.0.1:{port}/") as resp:
             assert resp.status == 200
             html = resp.read().decode("utf-8")
             assert "Camera Align HUD" in html
+            assert "btn-confirm-camera" in html
             assert "Pause Auto-Sort" in html
             assert "Reset Slots" in html
             assert "Rectified Grid" not in html
@@ -216,6 +288,8 @@ def test_dashboard_http_endpoints():
             assert status["slot_status"]["green"]["occupied"] == 1
             assert status["dry_run"] is True
             assert status["auto_sort_enabled"] is True
+            assert status["camera_confirmed"] is False
+            assert isinstance(status["alignment_guidance"], list)
             assert len(status["logs"]) >= 1
             assert "id" in status["logs"][0]
 
